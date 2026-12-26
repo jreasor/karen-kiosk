@@ -39,6 +39,8 @@ WORD_NUMBERS = {
     "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "ninety": 90, "half": 0.5,
 }
 _NUMBER_STEMS = (("hour", 3600), ("hr", 3600), ("min", 60), ("sec", 1))
+_UNIT_WORDS = {"s", "ss", "sec", "secs", "second", "seconds", "m", "min", "mins", "minute",
+               "minutes", "h", "hr", "hrs", "hour", "hours", "timer", "time"}
 _TOKEN_RE = re.compile(r"[a-z0-9.]+")
 
 
@@ -211,19 +213,30 @@ def now_ms():
 
 
 def public_state():
-    timers = []
     cur = now_ms()
-    for t in _state.get("timers", []):
-        remaining = t["end_ms"] - cur
-        if remaining <= 0:
-            continue
-        timers.append({
-            "name": t["name"],
-            "remaining_ms": remaining,
-            "duration_ms": t["duration_ms"],
-        })
+    with _state_lock:
+        timers, expired = [], []
+        for t in _state.get("timers", []):
+            (expired if t["end_ms"] <= cur else timers).append(t)
+        if expired:
+            fired = _state.setdefault("fired", [])
+            for t in expired:
+                fired.append({
+                    "name": t["name"],
+                    "fired_ms": t["end_ms"],
+                    "duration_ms": t["duration_ms"],
+                })
+            del fired[:-20]
+            _state["timers"] = timers
+            persist_state()
+    fired = list(_state.get("fired") or [])
     return {
-        "timers": timers,
+        "timers": [{
+            "name": t["name"],
+            "remaining_ms": t["end_ms"] - cur,
+            "duration_ms": t["duration_ms"],
+        } for t in timers],
+        "fired": fired,
         "weather": _state.get("weather") or {},
         "headlines": _state.get("headlines") or [],
         "shopping": _state.get("shopping") or {},
@@ -231,12 +244,9 @@ def public_state():
 
 
 def sweep_and_persist():
-    with _state_lock:
-        cur = now_ms()
-        kept = [t for t in _state.get("timers", []) if t["end_ms"] > cur]
-        if len(kept) != len(_state.get("timers", [])):
-            _state["timers"] = kept
-            persist_state()
+    # Expired timers are consumed by public_state (records fired events);
+    # keep the same name so callers just trigger a state refresh.
+    public_state()
 
 
 def weather_now():
@@ -294,10 +304,31 @@ def headlines_now():
     return titles
 
 
+def _poll_shopping_job(opid, last_op):
+    base = REMINDERS_URL.rsplit("/", 1)[0] + "/result/"
+    deadline = time.time() + 150
+    status = "timeout"
+    while time.time() < deadline:
+        time.sleep(2)
+        try:
+            with urllib.request.urlopen(base + opid, timeout=10) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            st = body.get("status", "pending")
+            if st not in ("pending", "queued"):
+                status = st
+                break
+        except Exception:
+            continue
+    with _state_lock:
+        _state["shopping"] = {"status": status, "last_op": last_op}
+        persist_state()
+
+
 def shopping_update(action, item):
+    last_op = f"{action}:{item}"
     if not REMINDERS_URL:
         with _state_lock:
-            _state["shopping"] = {"status": "bridge_offline", "last_op": f"{action}:{item}"}
+            _state["shopping"] = {"status": "bridge_offline", "last_op": last_op}
             persist_state()
         return f"The shopping list bridge is offline; I could not {action} {item}."
     try:
@@ -307,15 +338,25 @@ def shopping_update(action, item):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=20) as resp:
             body = json.loads(resp.read().decode("utf-8"))
+        if body.get("status") == "queued":
+            # Removes scan the whole iCloud list (~1 min), so they land as a
+            # background job; confirm initiation now, final status reaches
+            # /api/state via the poller.
+            opid = str(body.get("opid", ""))
+            with _state_lock:
+                _state["shopping"] = {"status": "pending", "last_op": last_op}
+                persist_state()
+            threading.Thread(target=_poll_shopping_job, args=(opid, last_op), daemon=True).start()
+            return f"Removing {item} from the shopping list."
         with _state_lock:
-            _state["shopping"] = {"status": "ok", "last_op": f"{action}:{item}", "list": body}
+            _state["shopping"] = {"status": "ok", "last_op": last_op, "list": body}
             persist_state()
         return f"Added {item} to the shopping list." if action == "add" else f"Removed {item} from the shopping list."
     except Exception as exc:
         with _state_lock:
-            _state["shopping"] = {"status": f"error:{exc}"[:80], "last_op": f"{action}:{item}"}
+            _state["shopping"] = {"status": f"error:{exc}"[:80], "last_op": last_op}
             persist_state()
         return f"I could not {action} {item}; the shopping list bridge failed."
 
@@ -324,7 +365,10 @@ def execute_tool(name, args, transcript=""):
     with _state_lock:
         timers = _state.setdefault("timers", [])
     if name == "start_timer":
-        label = str(args.get("name", "timer"))[:24].strip() or "timer"
+        # TTS-safe label: the 3B names unnamed timers by their duration
+        # ("5_seconds"), which TTS reads as "five underscore seconds".
+        label = " ".join(re.sub(r"[^A-Za-z ]", " ", str(args.get("name", ""))).split())[:24].lower()
+        unnamed = not label or label in _UNIT_WORDS
         try:
             secs = int(args.get("seconds", 60))
         except (TypeError, ValueError):
@@ -335,10 +379,15 @@ def execute_tool(name, args, transcript=""):
         if secs is None:
             secs = 60
         secs = max(1, min(86400, secs))
+        if unnamed:
+            with _state_lock:
+                label = f"timer{1 + len([t for t in timers if str(t['name']).startswith('timer')])}"
         with _state_lock:
             timers[:] = [t for t in timers if t["name"].lower() != label.lower()]
             timers.append({"name": label, "end_ms": now_ms() + secs * 1000, "duration_ms": secs * 1000})
             persist_state()
+        if unnamed:
+            return f"Timer {label[5:]} started for {phrase_duration(secs)}."
         return f"Timer {label} started for {phrase_duration(secs)}."
     if name == "cancel_timer":
         label = str(args.get("name", ""))[:24].strip().lower()

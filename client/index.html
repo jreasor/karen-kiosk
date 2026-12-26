@@ -127,6 +127,19 @@
     #timerRow .timer .tname {
       color: #1d9c1d;
     }
+    #timerRow.fire {
+      -webkit-animation: fireBlink 0.4s steps(1, end) 3;
+      animation: fireBlink 0.4s steps(1, end) 3;
+    }
+    #timerRow.fire .timer {
+      color: #ff5252;
+    }
+    @-webkit-keyframes fireBlink {
+      50% { opacity: 0.15; }
+    }
+    @keyframes fireBlink {
+      50% { opacity: 0.15; }
+    }
     #weatherLine {
       color: #2fbb2f;
       font-size: 14px;
@@ -680,6 +693,41 @@
       weatherLineEl.textContent = wx ? "WX " + wx : "";
     }
 
+    var lastFiredMs = 0;
+    var fireFlashTimer = null;
+
+    function announceFired(fired) {
+      var spoken = "";
+      var i, ev;
+      for (i = 0; i < fired.length; i++) {
+        ev = fired[i];
+        if (!ev || !ev.name || !(ev.fired_ms > lastFiredMs)) continue;
+        lastFiredMs = ev.fired_ms;
+        spoken += "Timer " + ev.name + " finished. ";
+      }
+      if (!spoken) return;
+      timerRowEl.className = "fire";
+      if (fireFlashTimer) {
+        clearTimeout(fireFlashTimer);
+      }
+      fireFlashTimer = setTimeout(function () { timerRowEl.className = ""; }, 1300);
+      var spoke = false;
+      try {
+        if (window.KarenTTS && window.KarenTTS.speak) {
+          window.KarenTTS.speak(spoken);
+          spoke = true;
+        }
+      } catch (e) {}
+      if (!spoke) {
+        try {
+          var synth = window.speechSynthesis;
+          if (synth && synth.speak) {
+            synth.speak(new window.SpeechSynthesisUtterance(spoken));
+          }
+        } catch (e2) {}
+      }
+    }
+
     var statePollTimer = null;
 
     function pollState() {
@@ -692,6 +740,7 @@
             try { data = JSON.parse(xhr.responseText); } catch (e) {}
             if (data && data.state) {
               renderState(data.state);
+              announceFired(data.state.fired || []);
             }
           }
         };
