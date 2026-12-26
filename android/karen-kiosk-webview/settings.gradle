@@ -1,0 +1,2 @@
+rootProject.name = 'karen-kiosk-webview'
+include ':app'

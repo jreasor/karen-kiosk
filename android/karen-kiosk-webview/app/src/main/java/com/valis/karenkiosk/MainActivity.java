@@ -1,6 +1,7 @@
 package com.valis.karenkiosk;
 
 import android.app.Activity;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
@@ -12,8 +13,8 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
 public class MainActivity extends Activity {
-    private static final String KAREN_URL = "http://bazzite.local:8080/";
-    private static final String ALLOWED_HOST = "bazzite.local";
+    private static final String KAREN_URL = "http://192.168.86.144:8283/";
+    private static final String ALLOWED_HOST = "192.168.86.144";
 
     private WebView webView;
 
@@ -33,7 +34,12 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                return false;
+                if (url == null) {
+                    return true;
+                }
+                Uri uri = Uri.parse(url);
+                String host = uri.getHost();
+                return !ALLOWED_HOST.equalsIgnoreCase(host);
             }
         });
 
