@@ -362,14 +362,28 @@
     }
 
     function stopSpeech() {
+      try {
+        if (window.KarenTTS) {
+          window.KarenTTS.stopTts();
+        }
+      } catch (e) {}
       var s = window.speechSynthesis;
       if (!s) return;
       try { s.cancel(); } catch (e) {}
     }
 
     function speakReply(text) {
+      if (!text) return;
+      try {
+        if (window.KarenTTS && window.KarenTTS.speak) {
+          window.KarenTTS.speak(String(text));
+          setStatus("SPEAKING");
+          setVisualState("speaking");
+          return;
+        }
+      } catch (e) {}
       var s = window.speechSynthesis;
-      if (!text || !s || typeof SpeechSynthesisUtterance === "undefined") return;
+      if (!s || typeof SpeechSynthesisUtterance === "undefined") return;
       try {
         var u = new SpeechSynthesisUtterance(text);
         u.lang = "en-US";
