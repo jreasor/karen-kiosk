@@ -108,6 +108,29 @@
     body.debug #debugHud {
       display: block;
     }
+    #widgets {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      padding: 10px 14px;
+      pointer-events: none;
+      font-size: 17px;
+      line-height: 1.5;
+      letter-spacing: 1px;
+      text-align: left;
+    }
+    #timerRow .timer {
+      color: #57ff4a;
+      margin-right: 18px;
+    }
+    #timerRow .timer .tname {
+      color: #1d9c1d;
+    }
+    #weatherLine {
+      color: #2fbb2f;
+      font-size: 14px;
+    }
     #status {
       font-size: 14px;
       letter-spacing: 2px;
@@ -122,6 +145,10 @@
 <body>
   <div id="app" class="state-idle">
     <canvas id="wave"></canvas>
+    <div id="widgets">
+      <div id="timerRow"></div>
+      <div id="weatherLine"></div>
+    </div>
     <div id="glow"></div>
     <div id="spinnerWrap">
       <svg id="spinner" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
@@ -153,6 +180,8 @@
     var canvas = document.getElementById("wave");
     var transcriptEl = document.getElementById("transcript");
     var replyEl = document.getElementById("reply");
+    var timerRowEl = document.getElementById("timerRow");
+    var weatherLineEl = document.getElementById("weatherLine");
     var ctx2d = canvas.getContext("2d");
 
     var SILENCE_THRESHOLD = 0.02;
@@ -623,9 +652,59 @@
       }
     });
 
+    function formatMs(ms) {
+      var total = Math.max(0, Math.ceil(ms / 1000));
+      var m = Math.floor(total / 60);
+      var s = total % 60;
+      function p2(n) { return (n < 10 ? "0" : "") + n; }
+      return p2(m) + ":" + p2(s);
+    }
+
+    function renderState(state) {
+      var timers = (state && state.timers) || [];
+      while (timerRowEl.firstChild) {
+        timerRowEl.removeChild(timerRowEl.firstChild);
+      }
+      var i, span, name;
+      for (i = 0; i < timers.length; i++) {
+        span = document.createElement("span");
+        span.className = "timer";
+        name = document.createElement("span");
+        name.className = "tname";
+        name.textContent = timers[i].name + " ";
+        span.appendChild(name);
+        span.appendChild(document.createTextNode(formatMs(timers[i].remaining_ms)));
+        timerRowEl.appendChild(span);
+      }
+      var wx = (state && state.weather && state.weather.summary) || "";
+      weatherLineEl.textContent = wx ? "WX " + wx : "";
+    }
+
+    var statePollTimer = null;
+
+    function pollState() {
+      var xhr = new XMLHttpRequest();
+      xhr.open("GET", "/api/state", true);
+      try {
+        xhr.onload = function () {
+          if (xhr.status === 200) {
+            var data = null;
+            try { data = JSON.parse(xhr.responseText); } catch (e) {}
+            if (data && data.state) {
+              renderState(data.state);
+            }
+          }
+        };
+        xhr.send();
+      } catch (e) {}
+    }
+
     window.addEventListener("resize", resizeCanvas);
     resizeCanvas();
     renderLoop();
+
+    pollState();
+    statePollTimer = setInterval(pollState, 2000);
   })();
   </script>
 </body>
