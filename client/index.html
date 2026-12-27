@@ -365,7 +365,8 @@
     var timeData = null;
 
     // Wave rendering: the mic analyser feeds silence detection only — the
-    // drawing is not mic-reactive. The sine wave animates while KAREN speaks
+    // drawing is not mic-reactive. A sharp triangle zigzag (the show's
+    // voice-screen look) animates while KAREN speaks
     // (driven by native TTS utterance events; WebAudio cannot sample the
     // native audio stream), otherwise the screen rests on a static glowing
     // flat line that dips to black briefly every 3 min to fight burn-in.
@@ -444,8 +445,17 @@
       glowStroke(path, "rgba(57,255,20," + (0.92 * brightness).toFixed(3) + ")", 3.5);
     }
 
-    // Speech-shaped envelope: two slow LFOs multiplied with a gate that
-    // drops out briefly (word pauses) — organic-ish, never a pure sine.
+    // Speech envelope: two slow LFOs multiplied with a gate that drops out
+    // briefly (word pauses). The wave itself is the show's voice-screen
+    // zigzag: sharp triangle peaks and valleys — near-vertical rises,
+    // pointy vertices, no curves (triWave period ≈ 133 px, full-period
+    // rise ≈ 324 px at peak envelope → nearly vertical sides).
+    function triWave(p) {
+      p = p % 4;
+      if (p < 0) p += 4;
+      return p < 1 ? p : p < 3 ? 2 - p : p - 4;
+    }
+
     function drawSpeakWave(now, brightness) {
       var w = canvas.width;
       var h = canvas.height;
@@ -460,7 +470,7 @@
       function path() {
         for (x = 0; x < w; x += 3) {
           amp = ampBase * (0.72 + 0.28 * Math.sin(x * 0.0042 + now * 0.0011));
-          y = mid + Math.sin(x * 0.031 - now * 0.011) * amp;
+          y = mid + triWave(x * 0.030 - now * 0.010) * amp;
           if (x === 0) ctx2d.moveTo(x, y);
           else ctx2d.lineTo(x, y);
         }
