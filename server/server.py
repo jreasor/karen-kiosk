@@ -232,6 +232,9 @@ def public_state():
             _state["timers"] = timers
             persist_state()
     fired = list(_state.get("fired") or [])
+    # Old fire events don't need to reach clients: the page alarms only on
+    # fires from the last 2 min, so stop shipping anything older than 10.
+    fired = [f for f in fired if cur - f["fired_ms"] <= 600000]
     return {
         "timers": [{
             "name": t["name"],
@@ -448,6 +451,9 @@ def execute_tool(name, args, transcript=""):
         if unnamed:
             with _state_lock:
                 label = f"timer{1 + len([t for t in timers if str(t['name']).startswith('timer')])}"
+        else:
+            # Joey's list convention: each word starts with a capital letter.
+            label = " ".join(w[:1].upper() + w[1:] for w in label.split())
         with _state_lock:
             timers[:] = [t for t in timers if t["name"].lower() != label.lower()]
             timers.append({"name": label, "end_ms": now_ms() + secs * 1000, "duration_ms": secs * 1000})
@@ -461,11 +467,12 @@ def execute_tool(name, args, transcript=""):
             return "No timer name given."
         with _state_lock:
             before = len(timers)
+            matched = [t["name"] for t in timers if t["name"].lower() == label]
             timers[:] = [t for t in timers if t["name"].lower() != label]
             persist_state()
             removed = before - len(timers)
         if removed:
-            return f"Timer {label} cancelled."
+            return f"Timer {matched[0] if matched else label} cancelled."
         return f"There is no {label} timer running."
     if name == "get_time":
         now_txt = time.strftime("%I:%M %p").lstrip("0")
