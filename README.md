@@ -1,15 +1,15 @@
 # Karen Kiosk
 
-A local-first, retro-phosphor voice kiosk pairing a repurposed Android client with a self-hosted Bazzite Linux inference backend. Audio is captured on the device, resampled to 16 kHz mono WAV, transcribed with `whisper-cli`, answered by Ollama (`qwen3.5:9b`), and spoken back on-device.
+A local-first, retro-phosphor voice kiosk pairing a repurposed Android client with a self-hosted Bazzite Linux inference backend. Audio is captured on the device, resampled to 16 kHz mono WAV, transcribed with `whisper-cli`, routed by Ollama (`llama3.2:3b` tool router with deterministic confirmations, `qwen3.5:9b` freeform chat fallback), and spoken back on-device.
 
 ## Current State
 
 - **End-to-end voice loop:** Verified (device capture -> HTTP `POST /api/voice` -> `ffmpeg` -> `whisper-cli` -> Ollama -> device playback).
-- **Burn-in-safe client (`client/index.html`):** Full-screen `#000000` canvas tap target, throttled idle wave (~15 fps), opacity-only radial phosphor glow (replaced `inset box-shadow` animations that stalled the Adreno 320 GPU), SVG spinner during upload, and hidden `?debug=1` / `localStorage` HUD.
-- **Native TTS:** Confirmed `window.speechSynthesis` works on Android 5.0.1 after pinning Google TTS (`com.google.android.tts`).
+- **Burn-in-safe client (`client/index.html`):** Full-screen `#000000` canvas tap target, throttled idle wave (~15 fps), opacity-only radial phosphor glow (replaced `inset box-shadow` animations that stalled the Adreno 320 GPU), SVG spinner during upload, live timer/weather widgets, and hidden `?debug=1` / `localStorage` HUD.
+- **Native TTS bridge:** the APK exposes Google TTS to the page as `window.KarenTTS` (`@JavascriptInterface`); WebView 43's `speechSynthesis` is a silent no-op on Android 5.0.1.
 - **Browser ceiling confirmed:** Stock Samsung Internet on Lollipop has no per-origin site permissions UI and cannot permanently suppress `getUserMedia` prompts or lock out address-bar reveals.
-- **Android wrapper in progress (`android/karen-kiosk-webview/`):** Minimal `WebView` starter that auto-grants `RESOURCE_AUDIO_CAPTURE` for the configured Bazzite host and enforces sticky immersive mode.
-- **Open issues:** Investigating `whisper-cli` accuracy regressions/clipping on short utterances, tuning `SILENCE_MS` / `SILENCE_THRESHOLD`, and adding Gradle build files + boot auto-start to the APK.
+- **Android kiosk wrapper (`android/karen-kiosk-webview/`):** shipped — auto-grants `RESOURCE_AUDIO_CAPTURE` for the configured host, enforces sticky immersive mode, `singleTask` + `BOOT_COMPLETED` receiver, and a native phosphor loading screen (Wi-Fi/server wait + burn-in-safe pulse + timeouts).
+- **Open issues:** Investigating `whisper-cli` accuracy regressions/clipping on short utterances, tuning `SILENCE_MS` / `SILENCE_THRESHOLD`, router-model personality tuning, and a DHCP reservation for the Bazzite IP hardcoded in the APK.
 
 ## Architecture
 
@@ -19,7 +19,7 @@ A local-first, retro-phosphor voice kiosk pairing a repurposed Android client wi
   │                                                            ├── ffmpeg (16 kHz mono)
   │                                                            ├── whisper-cli (Distrobox)
   │                                                            └── Ollama (qwen3.5:9b)
-  └── speechSynthesis (Google TTS) ◀── JSON {transcript, reply} ◀┘
+  └── KarenTTS bridge (native TextToSpeech) ◀── JSON {transcript, reply} ◀┘
 ```
 
 ## Environment Setup
@@ -43,12 +43,32 @@ adb shell settings put secure tts_default_synth com.google.android.tts
 ### Android Kiosk Wrapper (`android/karen-kiosk-webview/`)
 
 1. Update `KAREN_URL` and `ALLOWED_HOST` in `MainActivity.java` to match your Bazzite IP/hostname.
-2. Add Gradle wrapper/build files (`settings.gradle`, `build.gradle`), build the debug APK, and install:
+2. Build the debug APK with Android Studio's bundled JDK 11 (system Java 1.8 is too old) and install:
 
 ```bash
+JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home" ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n com.valis.karenkiosk/.MainActivity
 ```
+
+### Boot Auto-Start (rooted S4)
+
+The phone boots straight into Karen via KingRoot's boot hook running
+`/data/local/karen-boot.sh`, which launches `com.valis.karenkiosk/.MainActivity`
+the moment `sys.boot_completed` sets. The network wait lives in the app
+(loading screen with burn-in-safe pulse), not in the script.
+
+Gotchas:
+
+- The tracked script copy is `android/s4-scripts/karen-boot.sh` — keep the
+  device and repo copies in sync.
+- `/data/local` is root-only on this build: stage edits under
+  `/data/local/tmp/` with `adb push`, then install with
+  `adb shell "su -c 'cp /data/local/tmp/karen-boot-new.sh /data/local/karen-boot.sh && chmod 755 /data/local/karen-boot.sh'"`.
+- `svc wifi disable|enable` is silently ignored by the shell uid here — run it
+  as `su -c 'svc wifi enable'` (root).
+- Verify a boot with `adb shell cat /data/local/tmp/karen-boot.log` (expects
+  `Status: ok` and `RC=0`).
 
 ## Contributing
 
