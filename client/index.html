@@ -472,16 +472,18 @@
 
     function burstGeom(t0, t1, atk, rel) {
       var w = canvas.width;
-      var lo = w * 0.14;
-      var hi = w * 0.86;
+      var lo = w * 0.10;
+      var hi = w * 0.90;
       var wide = hi - lo;
-      var span = wide * (0.28 + Math.random() * 0.44);
-      var x0 = lo + Math.random() * (wide - span);
+      var span = wide * (0.88 + Math.random() * 0.09);
+      var x0 = lo + (wide - span) / 2;
+      var freq = (7 + Math.random() * 3) * 4 / span;
       return {
         t0: t0, t1: t1, atk: atk, rel: rel,
         x0: x0, x1: x0 + span,
         peakX: x0 + span * (0.30 + Math.random() * 0.40),
         phase: Math.random() * 4,
+        freq: freq,
         modF: 0.004 + Math.random() * 0.005,
         modP: Math.random() * 6.28
       };
@@ -543,7 +545,7 @@
       var envT = b ? Math.max(0, Math.min((now - b.t0) / b.atk, (b.t1 - now) / b.rel, 1)) : 0;
       var x, amp, y;
       function path() {
-        for (x = 0; x < w; x += 3) {
+        for (x = 0; x < w; x += 2) {
           amp = 0;
           if (envT > 0.02 && x >= b.x0 && x <= b.x1) {
             var rise = (x - b.x0) / (b.peakX - b.x0);
@@ -553,7 +555,7 @@
               amp = base * envT * envX * (0.60 + 0.40 * Math.sin(x * b.modF + b.modP));
             }
           }
-          y = mid + triWave(x * 0.088 + (b ? b.phase : 0)) * amp;
+          y = mid + triWave(x * (b ? b.freq : 0.07) + (b ? b.phase : 0)) * amp;
           if (x === 0) ctx2d.moveTo(x, y);
           else ctx2d.lineTo(x, y);
         }
