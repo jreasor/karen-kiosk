@@ -504,7 +504,15 @@
       var now = Date.now();
       var brightness = lineBrightness(now);
       var key = Math.round(brightness * 48);
-      if (karenSpeaking) {
+      if (appEl.className === "state-sending") {
+        // Wait spinner active: the wave stays hidden (blank panel) until
+        // the state leaves sending.
+        if (lastDrawKind !== "hidden") {
+          lastDrawKind = "hidden";
+          lastDrawKey = -1;
+          paintBlack();
+        }
+      } else if (karenSpeaking) {
         if (now - lastSpeakDrawMs >= SPEAK_DRAW_MS) {
           lastSpeakDrawMs = now;
           drawSpeakWave(now, brightness);
