@@ -221,6 +221,14 @@
       margin-top: 2vh;
       text-transform: uppercase;
     }
+    .phint {
+      font-size: 5.5vh;
+      letter-spacing: 2px;
+      color: #2fbb2f;
+      opacity: 0.55;
+      margin-top: 1.5vh;
+      text-transform: uppercase;
+    }
     #status {
       font-size: 14px;
       letter-spacing: 2px;
@@ -813,7 +821,9 @@
       } else if (p.kind === "shopping") {
         var glyph = "-";
         var word = "REMOVING";
-        if (!p.pending) {
+        if (p.confirm) {
+          word = "REMOVE?";
+        } else if (!p.pending) {
           if (p.ok) {
             glyph = p.action === "add" ? "+" : "-";
             word = p.action === "add" ? "ADDED" : "REMOVED";
@@ -822,10 +832,13 @@
             word = p.status === "not_found" ? "NOT FOUND" : "FAILED";
           }
         }
+        var removeWord = '<div class="pword">' + esc(word) + '</div>';
+        var hintText = p.confirm ? '<div class="phint">SAY YES OR NO</div>' : '';
         panelEl.innerHTML =
           '<div class="pbig">' + esc(glyph) + '</div>' +
-          '<div class="pword">' + esc(word) + '</div>' +
-          '<div class="ptext">' + esc(p.item) + '</div>';
+          removeWord +
+          '<div class="ptext">' + esc(p.item) + '</div>' +
+          hintText;
       } else {
         panelEl.innerHTML = "";
         panelEl.className = "";
