@@ -229,6 +229,60 @@
       margin-top: 1.5vh;
       text-transform: uppercase;
     }
+    #alarm {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 100%;
+      display: none;
+      -webkit-flex-direction: column;
+      flex-direction: column;
+      -webkit-align-items: center;
+      align-items: center;
+      -webkit-justify-content: center;
+      justify-content: center;
+      text-align: center;
+      pointer-events: none;
+      z-index: 6;
+      color: #39ff14;
+    }
+    #alarm.show {
+      display: -webkit-flex;
+      display: flex;
+      -webkit-animation: alarmPulse 1.6s ease-in-out infinite;
+      animation: alarmPulse 1.6s ease-in-out infinite;
+    }
+    @-webkit-keyframes alarmPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+    @keyframes alarmPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+    #alarm .abig {
+      font-size: 14vh;
+      line-height: 1;
+      color: #ff5252;
+      letter-spacing: 4px;
+    }
+    #alarm .anames {
+      font-size: 9vh;
+      letter-spacing: 2px;
+      color: #39ff14;
+      margin-top: 2vh;
+      text-transform: uppercase;
+      max-width: 92%;
+    }
+    #alarm .ahint {
+      font-size: 5.5vh;
+      letter-spacing: 2px;
+      color: #2fbb2f;
+      opacity: 0.55;
+      margin-top: 1.5vh;
+      text-transform: uppercase;
+    }
     #status {
       font-size: 14px;
       letter-spacing: 2px;
@@ -247,6 +301,7 @@
       <div id="timerRow"></div>
     </div>
     <div id="panel"></div>
+    <div id="alarm"></div>
     <div id="glow"></div>
     <div id="spinnerWrap">
       <svg id="spinner" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
@@ -280,6 +335,7 @@
     var replyEl = document.getElementById("reply");
     var timerRowEl = document.getElementById("timerRow");
     var panelEl = document.getElementById("panel");
+    var alarmEl = document.getElementById("alarm");
     var ctx2d = canvas.getContext("2d");
 
     var SILENCE_THRESHOLD = 0.02;
@@ -307,7 +363,21 @@
     var stopTimer = null;
     var idleTimer = null;
     var timeData = null;
-    var lastIdleDrawMs = 0;
+
+    // Wave rendering: the mic analyser feeds silence detection only — the
+    // drawing is not mic-reactive. The sine wave animates while KAREN speaks
+    // (driven by native TTS utterance events; WebAudio cannot sample the
+    // native audio stream), otherwise the screen rests on a static glowing
+    // flat line that dips to black briefly every 3 min to fight burn-in.
+    var BURN_CYCLE_MS = 180000;
+    var BURN_DIP_MS = 6000;
+    var SPEAK_DRAW_MS = 33;
+    var karenSpeaking = false;
+    var karenSpeechSeq = -1;
+    var ttsWatchdog = null;
+    var lastDrawKind = "";
+    var lastDrawKey = -1;
+    var lastSpeakDrawMs = 0;
 
     function setVisualState(state) {
       appEl.className = "state-" + state;
@@ -336,83 +406,106 @@
       canvas.height = Math.max(1, rect.height | 0);
     }
 
-    function drawIdleWave(phase) {
-      var w = canvas.width;
-      var h = canvas.height;
-      var drift = Math.sin(phase * 0.17) * (h * 0.06);
-      var mid = (h / 2) + drift;
-      var x;
+    // 1 during most of the cycle; eases to 0 and back over BURN_DIP_MS once
+    // every BURN_CYCLE_MS (sin arc = symmetric 3 s fade-out, 3 s fade-in).
+    function lineBrightness(now) {
+      var t = now % BURN_CYCLE_MS;
+      if (t >= BURN_DIP_MS) return 1;
+      var u = t / BURN_DIP_MS;
+      return 1 - Math.sin(Math.PI * u);
+    }
+
+    function paintBlack() {
       ctx2d.fillStyle = "#000000";
-      ctx2d.fillRect(0, 0, w, h);
-      if (isSending) return;
-      ctx2d.strokeStyle = "rgba(57, 255, 20, 0.35)";
-      ctx2d.lineWidth = 2;
+      ctx2d.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
+    // Static resting line: layered strokes fake the soft glow (no
+    // shadowBlur — that stalled the Adreno 320 GPU).
+    function glowStroke(buildPath, color, width) {
+      ctx2d.strokeStyle = color;
+      ctx2d.lineWidth = width;
       ctx2d.beginPath();
-      for (x = 0; x < w; x += 2) {
-        var y = mid + Math.sin(x * 0.025 + phase) * (h * 0.035);
-        if (x === 0) ctx2d.moveTo(x, y);
-        else ctx2d.lineTo(x, y);
-      }
+      buildPath();
       ctx2d.stroke();
     }
 
-    function drawLiveWave() {
+    function drawFlatLine(brightness) {
+      var w = canvas.width;
+      var mid = Math.round(canvas.height / 2) + 0.5;
+      paintBlack();
+      if (isSending) return;
+      function path() {
+        ctx2d.moveTo(0, mid);
+        ctx2d.lineTo(w, mid);
+      }
+      glowStroke(path, "rgba(57,255,20," + (0.13 * brightness).toFixed(3) + ")", 10);
+      glowStroke(path, "rgba(57,255,20," + (0.30 * brightness).toFixed(3) + ")", 5);
+      glowStroke(path, "rgba(57,255,20," + (0.92 * brightness).toFixed(3) + ")", 3.5);
+    }
+
+    // Speech-shaped envelope: two slow LFOs multiplied with a gate that
+    // drops out briefly (word pauses) — organic-ish, never a pure sine.
+    function drawSpeakWave(now, brightness) {
       var w = canvas.width;
       var h = canvas.height;
       var mid = h / 2;
-      var i, x, v, y;
-
-      ctx2d.fillStyle = "#000000";
-      ctx2d.fillRect(0, 0, w, h);
-
-      if (!analyser || !timeData) {
-        drawIdleWave(Date.now() * 0.004);
-        return;
+      var s1 = 0.55 + 0.45 * Math.sin(now * 0.0021 + Math.sin(now * 0.00031) * 2.6);
+      var s2 = 0.70 + 0.30 * Math.sin(now * 0.00077 + 1.3);
+      var pause = Math.sin(now * 0.00063) > -0.55 ? 1 : 0.12;
+      var alpha = Math.max(0.06, s1 * s2 * pause) * brightness;
+      paintBlack();
+      var ampBase = h * 0.30 * alpha;
+      var x, amp, y;
+      function path() {
+        for (x = 0; x < w; x += 3) {
+          amp = ampBase * (0.72 + 0.28 * Math.sin(x * 0.0042 + now * 0.0011));
+          y = mid + Math.sin(x * 0.031 - now * 0.011) * amp;
+          if (x === 0) ctx2d.moveTo(x, y);
+          else ctx2d.lineTo(x, y);
+        }
       }
+      glowStroke(path, "rgba(57,255,20," + (0.13 * brightness).toFixed(3) + ")", 10);
+      glowStroke(path, "rgba(57,255,20," + (0.30 * brightness).toFixed(3) + ")", 5);
+      glowStroke(path, "rgba(57,255,20," + (0.92 * brightness).toFixed(3) + ")", 3.5);
+    }
 
+    function pollRms() {
+      if (!isListening || isStopping || !analyser || !timeData) return;
       analyser.getByteTimeDomainData(timeData);
       var sumSq = 0;
+      var i;
       for (i = 0; i < timeData.length; i++) {
         var norm = (timeData[i] - 128) / 128;
         sumSq += norm * norm;
       }
       var rms = Math.sqrt(sumSq / timeData.length);
-
-      ctx2d.strokeStyle = "#39ff14";
-      ctx2d.lineWidth = 2.5;
-      ctx2d.beginPath();
-      for (i = 0; i < timeData.length; i++) {
-        x = (i / (timeData.length - 1)) * w;
-        v = (timeData[i] - 128) / 128;
-        y = mid + v * (h * 0.42);
-        if (i === 0) ctx2d.moveTo(x, y);
-        else ctx2d.lineTo(x, y);
-      }
-      ctx2d.stroke();
-
-      if (isListening && !isStopping) {
-        var now = Date.now();
-        if (rms < SILENCE_THRESHOLD) {
-          if (!silenceStartMs) silenceStartMs = now;
-          if ((now - recordStartMs) > MIN_RECORD_MS && (now - silenceStartMs) >= SILENCE_MS) {
-            stopRecording("SILENCE");
-          }
-        } else {
-          silenceStartMs = 0;
+      if (rms < SILENCE_THRESHOLD) {
+        if (!silenceStartMs) silenceStartMs = Date.now();
+        if ((Date.now() - recordStartMs) > MIN_RECORD_MS && (Date.now() - silenceStartMs) >= SILENCE_MS) {
+          stopRecording("SILENCE");
         }
+      } else {
+        silenceStartMs = 0;
       }
     }
 
     function renderLoop() {
       var now = Date.now();
-      if (isListening) {
-        drawLiveWave();
-      } else if (!isSending) {
-        if ((now - lastIdleDrawMs) >= 66) {
-          lastIdleDrawMs = now;
-          drawIdleWave(now * 0.0025);
+      var brightness = lineBrightness(now);
+      var key = Math.round(brightness * 48);
+      if (karenSpeaking) {
+        if (now - lastSpeakDrawMs >= SPEAK_DRAW_MS) {
+          lastSpeakDrawMs = now;
+          drawSpeakWave(now, brightness);
+          lastDrawKind = "speak";
         }
+      } else if (lastDrawKind !== "flat" || key !== lastDrawKey) {
+        lastDrawKind = "flat";
+        lastDrawKey = key;
+        drawFlatLine(brightness);
       }
+      pollRms();
       requestAnimationFrame(renderLoop);
     }
 
@@ -489,6 +582,11 @@
     }
 
     function stopSpeech() {
+      karenSpeaking = false;
+      if (ttsWatchdog) {
+        clearTimeout(ttsWatchdog);
+        ttsWatchdog = null;
+      }
       try {
         if (window.KarenTTS) {
           window.KarenTTS.stopTts();
@@ -499,11 +597,41 @@
       try { s.cancel(); } catch (e) {}
     }
 
+    // Native TTS events land here (see MainActivity): (seq, true) from
+    // onStart, (seq, false) from onDone/onError. A stale false from a
+    // QUEUE_FLUSH'd utterance loses to the newer utterance's seq.
+    window.__karenTts = function (seq, on) {
+      seq = Math.floor(Number(seq) || 0);
+      if (on) {
+        karenSpeechSeq = seq;
+        karenSpeaking = true;
+      } else if (seq === karenSpeechSeq) {
+        karenSpeaking = false;
+      }
+      if (ttsWatchdog) {
+        clearTimeout(ttsWatchdog);
+        ttsWatchdog = null;
+      }
+    };
+
+    // If the TTS engine never delivers a callback, release the speaking
+    // wave on a conservative duration estimate (~90 ms per spoken char).
+    function armTtsWatchdog(text) {
+      if (ttsWatchdog) clearTimeout(ttsWatchdog);
+      var ms = 1200 + String(text).length * 90;
+      ttsWatchdog = setTimeout(function () {
+        ttsWatchdog = null;
+        karenSpeaking = false;
+      }, ms);
+    }
+
     function speakReply(text) {
       if (!text) return;
       try {
         if (window.KarenTTS && window.KarenTTS.speak) {
           window.KarenTTS.speak(String(text));
+          karenSpeaking = true;
+          armTtsWatchdog(text);
           setStatus("SPEAKING");
           setVisualState("speaking");
           return;
@@ -517,11 +645,13 @@
         u.rate = 1.0;
         u.pitch = 1.0;
         u.onstart = function () {
+          karenSpeaking = true;
+          armTtsWatchdog(text);
           setStatus("SPEAKING");
           setVisualState("speaking");
         };
-        u.onend = function () { scheduleIdle(800); };
-        u.onerror = function () { scheduleIdle(1200); };
+        u.onend = function () { karenSpeaking = false; scheduleIdle(800); };
+        u.onerror = function () { karenSpeaking = false; scheduleIdle(1200); };
         s.cancel();
         s.speak(u);
       } catch (e) {}
@@ -742,6 +872,10 @@
     }
 
     appEl.addEventListener("click", function () {
+      if (alarmActive) {
+        acknowledgeAlarm();
+        return;
+      }
       if (isSending) return;
       if (isListening && !isStopping) {
         stopRecording("MANUAL");
@@ -867,36 +1001,132 @@
     var lastFiredMs = 0;
     var fireFlashTimer = null;
 
+    // Repeating alarm: two-tone beeps + a spoken reminder each ~9 s cycle
+    // until a screen tap acknowledges (the tap is swallowed by the alarm,
+    // not passed to the record trigger). Fired timers accumulate.
+    var alarmNames = [];
+    var alarmActive = false;
+    var alarmCycleTimer = null;
+    var alarmSpeakTimer = null;
+    var alarmCtx = null;
+
+    function startAlarm(names) {
+      var i;
+      for (i = 0; i < names.length; i++) {
+        if (alarmNames.indexOf(String(names[i])) < 0) {
+          alarmNames.push(String(names[i]));
+        }
+      }
+      renderAlarm();
+      if (!alarmActive) {
+        alarmActive = true;
+        alarmCycle();
+      }
+    }
+
+    function renderAlarm() {
+      var label = alarmNames.map(function (n) { return esc(n); }).join(", ");
+      alarmEl.innerHTML = '<div class="abig">TIMER UP</div>' +
+        '<div class="anames">' + label + '</div>' +
+        '<div class="ahint">TAP TO DISMISS</div>';
+      alarmEl.className = "show";
+    }
+
+    function alarmCycle() {
+      if (!alarmActive) return;
+      if (isListening || isSending || isStopping) {
+        alarmCycleTimer = setTimeout(alarmCycle, 1500);
+        return;
+      }
+      alarmBeeps();
+      if (alarmSpeakTimer) {
+        clearTimeout(alarmSpeakTimer);
+      }
+      alarmSpeakTimer = setTimeout(function () {
+        alarmSpeakTimer = null;
+        if (!alarmActive) return;
+        var spoken = "";
+        var i;
+        for (i = 0; i < alarmNames.length; i++) {
+          spoken += "Timer " + alarmNames[i] + " finished. ";
+        }
+        try {
+          if (window.KarenTTS && window.KarenTTS.speak) {
+            window.KarenTTS.speak(spoken);
+            karenSpeaking = true;
+            armTtsWatchdog(spoken);
+          }
+        } catch (e) {}
+      }, 2600);
+      alarmCycleTimer = setTimeout(alarmCycle, 9000);
+    }
+
+    function acknowledgeAlarm() {
+      alarmActive = false;
+      alarmNames = [];
+      if (alarmCycleTimer) {
+        clearTimeout(alarmCycleTimer);
+        alarmCycleTimer = null;
+      }
+      if (alarmSpeakTimer) {
+        clearTimeout(alarmSpeakTimer);
+        alarmSpeakTimer = null;
+      }
+      stopSpeech();
+      alarmEl.className = "";
+      alarmEl.innerHTML = "";
+    }
+
+    function alarmBeeps() {
+      try {
+        var Ctor = window.AudioContext || window.webkitAudioContext;
+        if (!Ctor) return;
+        if (!alarmCtx) alarmCtx = new Ctor();
+        if (alarmCtx.state === "suspended" && alarmCtx.resume) {
+          alarmCtx.resume();
+        }
+        var t0 = alarmCtx.currentTime + 0.05;
+        var seq = [[880, 0], [880, 0.32], [880, 0.64], [1174, 1.05], [1174, 1.37]];
+        var i, osc, gain, at, f;
+        for (i = 0; i < seq.length; i++) {
+          f = seq[i][0];
+          at = t0 + seq[i][1];
+          osc = alarmCtx.createOscillator();
+          gain = alarmCtx.createGain();
+          osc.type = "square";
+          osc.frequency.value = f;
+          gain.gain.setValueAtTime(0.0001, at);
+          gain.gain.exponentialRampToValueAtTime(0.22, at + 0.02);
+          gain.gain.setValueAtTime(0.22, at + 0.14);
+          gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.17);
+          osc.connect(gain);
+          gain.connect(alarmCtx.destination);
+          osc.start(at);
+          osc.stop(at + 0.19);
+        }
+      } catch (e) {}
+    }
+
     function announceFired(fired) {
-      var spoken = "";
+      var names = [];
       var i, ev;
       for (i = 0; i < fired.length; i++) {
         ev = fired[i];
         if (!ev || !ev.name || !(ev.fired_ms > lastFiredMs)) continue;
+        // The server's fired list survives restarts (caps at 20 by count).
+        // Only timers finished within the last 2 min get the alarm; stale
+        // entries never re-arm it on page load.
+        if (Date.now() - ev.fired_ms > 120000) continue;
         lastFiredMs = ev.fired_ms;
-        spoken += "Timer " + ev.name + " finished. ";
+        names.push(ev.name);
       }
-      if (!spoken) return;
+      if (!names.length) return;
       timerRowEl.className = "fire";
       if (fireFlashTimer) {
         clearTimeout(fireFlashTimer);
       }
       fireFlashTimer = setTimeout(function () { timerRowEl.className = ""; }, 1300);
-      var spoke = false;
-      try {
-        if (window.KarenTTS && window.KarenTTS.speak) {
-          window.KarenTTS.speak(spoken);
-          spoke = true;
-        }
-      } catch (e) {}
-      if (!spoke) {
-        try {
-          var synth = window.speechSynthesis;
-          if (synth && synth.speak) {
-            synth.speak(new window.SpeechSynthesisUtterance(spoken));
-          }
-        } catch (e2) {}
-      }
+      startAlarm(names);
     }
 
     var statePollTimer = null;
@@ -919,7 +1149,11 @@
       } catch (e) {}
     }
 
-    window.addEventListener("resize", resizeCanvas);
+    window.addEventListener("resize", function () {
+      resizeCanvas();
+      lastDrawKind = "";
+      lastDrawKey = -1;
+    });
     resizeCanvas();
     renderLoop();
 
