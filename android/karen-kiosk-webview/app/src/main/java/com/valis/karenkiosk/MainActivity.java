@@ -1,27 +1,70 @@
 package com.valis.karenkiosk;
 
+import android.animation.Keyframe;
+import android.animation.ObjectAnimator;
+import android.animation.PropertyValuesHolder;
 import android.app.Activity;
+import android.graphics.Typeface;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.speech.tts.TextToSpeech;
+import android.util.TypedValue;
 import android.webkit.JavascriptInterface;
-import java.util.Locale;
-import android.view.View;
-import android.view.WindowManager;
 import android.webkit.PermissionRequest;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Locale;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
 
 public class MainActivity extends Activity {
     private static final String KAREN_URL = "http://192.168.86.144:8283/";
     private static final String ALLOWED_HOST = "192.168.86.144";
+    private static final int WIFI_TIMEOUT_MS = 120000;
+    private static final int SERVER_TIMEOUT_MS = 90000;
+    private static final int POLL_MS = 2000;
+    private static final int PULSE_MS = 3000;
+    private static final int COLOR_BRIGHT = 0xFF57FF4A;
+    private static final int COLOR_DIM = 0xFF2FBB2F;
+    private static final char[] SPINNER_FRAMES = { '|', '/', '-', '\\' };
 
     private WebView webView;
     private TextToSpeech tts;
     private boolean ttsReady;
+
+    private LinearLayout loadingBox;
+    private TextView loadingSpinner;
+    private TextView loadingText;
+    private Handler uiHandler;
+    private Thread bootThread;
+    private int spinnerPos;
+
+    private final Runnable spinnerTick = new Runnable() {
+        @Override
+        public void run() {
+            TextView sp = loadingSpinner;
+            if (sp != null) {
+                sp.setText(String.valueOf(SPINNER_FRAMES[spinnerPos % SPINNER_FRAMES.length]));
+                spinnerPos++;
+                uiHandler.postDelayed(this, 300);
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -44,7 +87,6 @@ public class MainActivity extends Activity {
         });
 
         webView = new WebView(this);
-        setContentView(webView);
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -91,8 +133,200 @@ public class MainActivity extends Activity {
         });
 
         webView.addJavascriptInterface(this, "KarenTTS");
-        webView.loadUrl(KAREN_URL);
+
+        uiHandler = new Handler(Looper.getMainLooper());
+        setContentView(buildLoadingView());
         applyImmersiveMode();
+        uiHandler.post(spinnerTick);
+        bootThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                waitForConnection();
+            }
+        });
+        bootThread.start();
+    }
+
+    private View buildLoadingView() {
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(0xFF000000);
+
+        loadingBox = new LinearLayout(this);
+        loadingBox.setOrientation(LinearLayout.VERTICAL);
+        loadingBox.setGravity(Gravity.CENTER);
+        loadingBox.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        TextView title = new TextView(this);
+        title.setText("KAREN");
+        title.setTextColor(COLOR_BRIGHT);
+        title.setTypeface(Typeface.MONOSPACE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
+        title.setGravity(Gravity.CENTER);
+
+        loadingSpinner = new TextView(this);
+        loadingSpinner.setTextColor(COLOR_BRIGHT);
+        loadingSpinner.setTypeface(Typeface.MONOSPACE);
+        loadingSpinner.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        loadingSpinner.setGravity(Gravity.CENTER);
+        loadingSpinner.setText("|");
+
+        loadingText = new TextView(this);
+        loadingText.setTextColor(COLOR_DIM);
+        loadingText.setTypeface(Typeface.MONOSPACE);
+        loadingText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        loadingText.setGravity(Gravity.CENTER);
+        loadingText.setText("BOOTING");
+
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.gravity = Gravity.CENTER_HORIZONTAL;
+        title.setLayoutParams(titleLp);
+        LinearLayout.LayoutParams spinnerLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        spinnerLp.gravity = Gravity.CENTER_HORIZONTAL;
+        spinnerLp.topMargin = (int) TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, 16, getResources().getDisplayMetrics());
+        loadingSpinner.setLayoutParams(spinnerLp);
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        textLp.gravity = Gravity.CENTER_HORIZONTAL;
+        textLp.topMargin = (int) TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, 12, getResources().getDisplayMetrics());
+        loadingText.setLayoutParams(textLp);
+
+        loadingBox.addView(title);
+        loadingBox.addView(loadingSpinner);
+        loadingBox.addView(loadingText);
+        frame.addView(loadingBox);
+
+        // Burn-in discipline: the loading text holds full opacity, then dips
+        // briefly to zero (80%..97% of the cycle) so no phosphor segment stays
+        // lit statically.
+        Keyframe kf0 = Keyframe.ofFloat(0f, 1f);
+        Keyframe kf1 = Keyframe.ofFloat(0.80f, 1f);
+        Keyframe kf2 = Keyframe.ofFloat(0.90f, 0f);
+        Keyframe kf3 = Keyframe.ofFloat(0.97f, 1f);
+        Keyframe kf4 = Keyframe.ofFloat(1f, 1f);
+        PropertyValuesHolder alpha = PropertyValuesHolder.ofKeyframe(View.ALPHA, kf0, kf1, kf2, kf3, kf4);
+        ObjectAnimator pulse = ObjectAnimator.ofPropertyValuesHolder(loadingBox, alpha);
+        pulse.setDuration(PULSE_MS);
+        pulse.setRepeatCount(ObjectAnimator.INFINITE);
+        pulse.start();
+
+        return frame;
+    }
+
+    private void waitForConnection() {
+        boolean hadWifi = false;
+        long wifiDeadline = 0;
+        long serverDeadline = 0;
+        boolean serverTimedOut = false;
+        while (!Thread.currentThread().isInterrupted()) {
+            boolean wifi = wifiConnected();
+            long now = SystemClock.elapsedRealtime();
+            if (wifi != hadWifi) {
+                hadWifi = wifi;
+                serverDeadline = 0;
+                serverTimedOut = false;
+            }
+            if (!wifi) {
+                if (wifiDeadline == 0) {
+                    wifiDeadline = now + WIFI_TIMEOUT_MS;
+                }
+                setStatus(now > wifiDeadline ? "WI-FI TIMEOUT - STILL TRYING" : "WAITING FOR WI-FI");
+            } else {
+                wifiDeadline = 0;
+                if (serverDeadline == 0) {
+                    serverDeadline = now + SERVER_TIMEOUT_MS;
+                }
+                if (!serverTimedOut && now > serverDeadline) {
+                    serverTimedOut = true;
+                }
+                if (serverUp()) {
+                    break;
+                }
+                setStatus(serverTimedOut ? "SERVER TIMEOUT - STILL RETRYING" : "CONNECTING TO SERVER");
+            }
+            try {
+                Thread.sleep(POLL_MS);
+            } catch (InterruptedException e) {
+                break;
+            }
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            return;
+        }
+        swapToWebView();
+    }
+
+    private void setStatus(final String msg) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (loadingText != null) {
+                    loadingText.setText(msg);
+                }
+            }
+        });
+    }
+
+    private void swapToWebView() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (isFinishing() || webView == null) {
+                    return;
+                }
+                loadingBox = null;
+                loadingText = null;
+                loadingSpinner = null;
+                uiHandler.removeCallbacks(spinnerTick);
+                setContentView(webView);
+                webView.loadUrl(KAREN_URL);
+                applyImmersiveMode();
+            }
+        });
+    }
+
+    private boolean wifiConnected() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        NetworkInfo info = cm == null ? null : cm.getActiveNetworkInfo();
+        return info != null && info.isConnected() && info.getType() == ConnectivityManager.TYPE_WIFI;
+    }
+
+    private boolean serverUp() {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(KAREN_URL + "api/state").openConnection();
+            conn.setConnectTimeout(2500);
+            conn.setReadTimeout(2500);
+            conn.setRequestMethod("GET");
+            int code = conn.getResponseCode();
+            return code >= 200 && code < 300;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private void applyImmersiveMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            View content = findViewById(android.R.id.content);
+            if (content != null) {
+                content.setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                );
+            }
+        }
     }
 
     @Override
@@ -100,19 +334,6 @@ public class MainActivity extends Activity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             applyImmersiveMode();
-        }
-    }
-
-    private void applyImmersiveMode() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            webView.setSystemUiVisibility(
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                    | View.SYSTEM_UI_FLAG_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                    | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-            );
         }
     }
 
@@ -138,6 +359,13 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (bootThread != null) {
+            bootThread.interrupt();
+            bootThread = null;
+        }
+        if (uiHandler != null) {
+            uiHandler.removeCallbacks(spinnerTick);
+        }
         if (tts != null) {
             tts.stop();
             tts.shutdown();
@@ -149,4 +377,3 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 }
-
