@@ -107,6 +107,7 @@ REMINDERS_URL = os.environ.get("KAREN_REMINDERS_URL", "")
 REMINDERS_TOKEN = os.environ.get("KAREN_BRIDGE_TOKEN", "")
 
 CACHE_TTL_S = 600
+PANEL_HOLD_S = {"time": 60, "weather": 60, "shopping": 15}
 
 TOOLS = [
     {
@@ -185,7 +186,7 @@ WEATHER_CODES = {
 }
 
 _state_lock = threading.Lock()
-_state = {"timers": [], "weather": {}, "headlines": [], "shopping": {}}
+_state = {"timers": [], "weather": {}, "headlines": [], "shopping": {}, "panel": {}}
 _cache = {}
 
 
@@ -241,7 +242,43 @@ def public_state():
         "weather": _state.get("weather") or {},
         "headlines": _state.get("headlines") or [],
         "shopping": _state.get("shopping") or {},
+        "panel": _active_panel(),
     }
+
+
+def _set_panel(kind, fields, hold_s):
+    # Burn-in-safe display: panels auto-expire and the client pulses them;
+    # nothing big or static is ever on screen.
+    set_ms = now_ms()
+    panel = {"kind": kind, "set_ms": set_ms, "until_ms": set_ms + int(hold_s * 1000)}
+    panel.update(fields)
+    with _state_lock:
+        _state["panel"] = panel
+        persist_state()
+
+
+def _active_panel():
+    panel = _state.get("panel") or {}
+    if panel.get("until_ms", 0) > now_ms():
+        return dict(panel)
+    return {}
+
+
+def _weather_icon(text):
+    t = (text or "").lower()
+    if "clear" in t or "sunny" in t:
+        return "sun"
+    if "partly" in t:
+        return "partly"
+    if "fog" in t or "haze" in t or "mist" in t:
+        return "fog"
+    if "snow" in t or "sleet" in t:
+        return "snow"
+    if "thunder" in t or "storm" in t:
+        return "storm"
+    if "rain" in t or "drizzle" in t or "shower" in t:
+        return "rain"
+    return "cloud"
 
 
 def sweep_and_persist():
@@ -312,7 +349,7 @@ def _bridge_headers():
     return headers
 
 
-def _poll_shopping_job(opid, last_op):
+def _poll_shopping_job(opid, last_op, item, action):
     base = REMINDERS_URL.rsplit("/", 1)[0] + "/result/"
     req = urllib.request.Request(
         base + opid,
@@ -335,6 +372,14 @@ def _poll_shopping_job(opid, last_op):
     with _state_lock:
         _state["shopping"] = {"status": status, "last_op": last_op}
         persist_state()
+    ok = status.startswith("removed:") and not status.startswith("removed:0")
+    _set_panel("shopping", {
+        "action": action,
+        "item": item,
+        "ok": ok,
+        "pending": False,
+        "status": status,
+    }, PANEL_HOLD_S["shopping"])
 
 
 def shopping_update(action, item):
@@ -343,6 +388,8 @@ def shopping_update(action, item):
         with _state_lock:
             _state["shopping"] = {"status": "bridge_offline", "last_op": last_op}
             persist_state()
+        _set_panel("shopping", {"action": action, "item": item, "ok": False,
+                                "pending": False, "status": "bridge_offline"}, PANEL_HOLD_S["shopping"])
         return f"The shopping list bridge is offline; I could not {action} {item}."
     try:
         req = urllib.request.Request(
@@ -361,16 +408,22 @@ def shopping_update(action, item):
             with _state_lock:
                 _state["shopping"] = {"status": "pending", "last_op": last_op}
                 persist_state()
-            threading.Thread(target=_poll_shopping_job, args=(opid, last_op), daemon=True).start()
+            _set_panel("shopping", {"action": action, "item": item, "ok": True,
+                                    "pending": True, "status": "queued"}, PANEL_HOLD_S["shopping"])
+            threading.Thread(target=_poll_shopping_job, args=(opid, last_op, item, action), daemon=True).start()
             return f"Removing {item} from the shopping list."
         with _state_lock:
             _state["shopping"] = {"status": "ok", "last_op": last_op, "list": body}
             persist_state()
+        _set_panel("shopping", {"action": action, "item": item, "ok": True,
+                                "pending": False, "status": "ok"}, PANEL_HOLD_S["shopping"])
         return f"Added {item} to the shopping list." if action == "add" else f"Removed {item} from the shopping list."
     except Exception as exc:
         with _state_lock:
             _state["shopping"] = {"status": f"error:{exc}"[:80], "last_op": last_op}
             persist_state()
+        _set_panel("shopping", {"action": action, "item": item, "ok": False,
+                                "pending": False, "status": "error"}, PANEL_HOLD_S["shopping"])
         return f"I could not {action} {item}; the shopping list bridge failed."
 
 
@@ -415,12 +468,25 @@ def execute_tool(name, args, transcript=""):
             return f"Timer {label} cancelled."
         return f"There is no {label} timer running."
     if name == "get_time":
-        return "It is " + time.strftime("%I:%M %p").lstrip("0") + "."
+        now_txt = time.strftime("%I:%M %p").lstrip("0")
+        _set_panel("time", {
+            "h": time.strftime("%I").lstrip("0"),
+            "m": time.strftime("%M"),
+            "ap": time.strftime("%p"),
+        }, PANEL_HOLD_S["time"])
+        return "It is " + now_txt + "."
     if name == "get_weather":
         try:
             record = weather_now()
         except Exception:
             return "I could not fetch weather right now."
+        temp = int(round(record["temp_f"]))
+        text = record.get("text", "")
+        _set_panel("weather", {
+            "temp_f": temp,
+            "text": text,
+            "icon": _weather_icon(text),
+        }, PANEL_HOLD_S["weather"])
         return (
             f"It is currently {record['temp_f']:.0f} degrees, {record['text']}, "
             f"and it feels like {record['feels_f']:.0f} degrees."
@@ -435,6 +501,105 @@ def execute_tool(name, args, transcript=""):
     if name == "update_shopping_list":
         return shopping_update(str(args.get("action", "add")), str(args.get("item", ""))[:64])
     return f"I do not have a tool called {name}."
+
+
+# Deterministic command layer. The 3B router misfires on some phrasings
+# (observed: a shopping add fell through to the chat model, which then
+# *claimed* the item was added — nothing reached the bridge). Imperative
+# commands must never depend on the router: match them locally, run the real
+# tool, and only fall to the LLM for unstructured requests.
+_SHOP_ADD_RE = re.compile(
+    r"\b(?:add|put|buy)\s+(?:some\s+|the\s+|a\s+|an\s+)?"
+    r"([A-Za-z0-9][A-Za-z0-9' \-]{0,60})\s+"
+    r"(?:to|on|in|into|onto)\s+"
+    r"(?:(?:the|my|our|your|santa's|mom's|dad's)\s+)?"
+    r"(?:shopping\s+|grocery\s+)?list\b", re.I)
+_SHOP_REMOVE_RE = re.compile(
+    r"\b(?:remove|delete|take|drop|cross|erase|scratch)\s+"
+    r"(?:the\s+|some\s+|a\s+|an\s+)?"
+    r"([A-Za-z0-9][A-Za-z0-9' \-]{0,60})\s+"
+    r"(?:from|off|out\s+of)\s+"
+    r"(?:(?:the|my|our|your|mom's|dad's)\s+)?"
+    r"(?:shopping\s+|grocery\s+)?list\b", re.I)
+_TIMER_SET_RE = re.compile(
+    r"\b(?:set|start|create|begin)\s+"
+    r"(?:a\s+|an\s+|the\s+|up\s+|another\s+)?"
+    r"([a-z]+(?:\s+[a-z]+){0,3}\s+)?(?:timer|countdown)\b", re.I)
+_TIMER_CANCEL_RE = re.compile(
+    r"\b(?:cancel|stop|clear|kill|remove)\s+"
+    r"(?:the\s+|my\s+|a\s+)?"
+    r"(?:([a-z]+(?:\s+[a-z]+){0,3})\s+)?timers?\b", re.I)
+_TIME_RES = (
+    re.compile(r"\bwhat(?:'s|s|is)?\s+the\s+time\b", re.I),
+    re.compile(r"\bwhat(?:'s|s)?\s+the\s+current\s+time\b", re.I),
+    re.compile(r"\bwhat\s+time\s+is\s+it\b", re.I),
+    re.compile(r"\btell\s+me\s+the\s+time\b", re.I),
+    re.compile(r"\bcurrent\s+time\b", re.I),
+)
+_WEATHER_RES = (
+    re.compile(r"\bweather\b", re.I),
+    re.compile(r"\bforecast\b", re.I),
+    re.compile(r"\btemperature\b", re.I),
+    re.compile(r"\bhow\s+(?:cold|hot|warm|humid|rainy|sunny|windy|muggy)\s+(?:is\s+it|outside)", re.I),
+    re.compile(r"\bis\s+it\s+(?:cold|hot|raining|snowing|sunny|rainy|foggy|warm)\s+(?:outside|out|today|there)\b", re.I),
+)
+_HEADLINE_RES = (
+    re.compile(r"\bheadlines?\b", re.I),
+    re.compile(r"\b(?:top|latest|current)\s+news\b", re.I),
+)
+_QUESTION_PREFIX_RE = re.compile(r"\b(?:did|didn't|did not|have you|has it|is it)\b", re.I)
+
+
+def _deterministic_intent(transcript):
+    # Return a spoken reply when the transcript is an imperative that maps
+    # cleanly onto a tool, else None (fall through to the LLM path).
+    t = " " + re.sub(r"[,.!]", " ", (transcript or "").strip()) + " "
+    # Question openers ("did you add X") must not re-fire MUTATING tools;
+    # read-only tools are safe to answer deterministically either way.
+    question = bool(_QUESTION_PREFIX_RE.search(t))
+    m = _SHOP_ADD_RE.search(t)
+    if m and not question:
+        item = m.group(1).strip()
+        if 2 <= len(item) <= 64:
+            return shopping_update("add", item)
+    m = _SHOP_REMOVE_RE.search(t)
+    if m and not question:
+        item = m.group(1).strip()
+        if 2 <= len(item) <= 64:
+            return shopping_update("remove", item)
+    m = _TIMER_SET_RE.search(t)
+    if m and not question:
+        label = (m.group(1) or "").strip()
+        if label in _UNIT_WORDS:
+            label = ""
+        return execute_tool("start_timer", {"name": label}, transcript)
+    m = _TIMER_CANCEL_RE.search(t)
+    if m and not question:
+        if re.search(r"\ball\s+timers?\b", t):
+            with _state_lock:
+                timers = _state.setdefault("timers", [])
+                n = len(timers)
+                timers[:] = []
+                persist_state()
+            return "All timers cancelled." if n else "No timers are running."
+        label = (m.group(1) or "").strip()
+        if label and label not in _UNIT_WORDS:
+            return execute_tool("cancel_timer", {"name": label}, transcript)
+        with _state_lock:
+            timers = _state.setdefault("timers", [])
+            if len(timers) == 1:
+                return execute_tool("cancel_timer", {"name": timers[0]["name"]}, transcript)
+        return None
+    for rx in _TIME_RES:
+        if rx.search(t):
+            return execute_tool("get_time", {}, transcript)
+    for rx in _WEATHER_RES:
+        if rx.search(t):
+            return execute_tool("get_weather", {}, transcript)
+    for rx in _HEADLINE_RES:
+        if rx.search(t):
+            return execute_tool("get_headlines", {}, transcript)
+    return None
 
 
 def _chat(msgs, model=None, with_tools=True):
@@ -458,6 +623,13 @@ def _chat(msgs, model=None, with_tools=True):
 
 
 def ask_ollama(transcript):
+    # Deterministic imperative layer runs before any model: the 3B router
+    # misfires on some phrasings and the chat fallback then improvised a
+    # false "added" confirmation. Only unstructured turns reach the models.
+    det = _deterministic_intent(transcript)
+    if det:
+        print(f"[ask] deterministic -> {det[:72]}", flush=True)
+        return det
     # One model round: route to tools, then speak deterministic confirmations.
     # llama3.2:3b routes tools but its freeform text is unreliable (schema-JSON
     # junk, misrouted tool calls on greetings), so any turn with no tool call
