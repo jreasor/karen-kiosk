@@ -107,7 +107,7 @@ REMINDERS_URL = os.environ.get("KAREN_REMINDERS_URL", "")
 REMINDERS_TOKEN = os.environ.get("KAREN_BRIDGE_TOKEN", "")
 
 CACHE_TTL_S = 600
-PANEL_HOLD_S = {"time": 180, "weather": 180, "shopping": 15}
+PANEL_HOLD_S = {"time": 180, "weather": 180, "shopping": 15, "shopping_confirm": 30}
 
 TOOLS = [
     {
@@ -499,7 +499,11 @@ def execute_tool(name, args, transcript=""):
         spoken = " ".join(f"{title}." for title in titles[:2])
         return f"Top headlines: {spoken}"
     if name == "update_shopping_list":
-        return shopping_update(str(args.get("action", "add")), str(args.get("item", ""))[:64])
+        action = str(args.get("action", "add"))[:64]
+        item = str(args.get("item", ""))[:64]
+        if action == "remove":
+            return _arm_remove_confirm(item)
+        return shopping_update(action, item)
     return f"I do not have a tool called {name}."
 
 
@@ -549,6 +553,90 @@ _HEADLINE_RES = (
 )
 _QUESTION_PREFIX_RE = re.compile(r"\b(?:did|didn't|did not|have you|has it|is it)\b", re.I)
 
+# Remove-confirmation gate: whisper misheard "cereal"<->"serial" both
+# directions in one bench session and a misfired remove deleted real
+# reminders. Removes never leave without an explicit yes.
+_CONFIRM_WINDOW_S = 30
+_YES_RE = re.compile(
+    r"\b(?:yes|yeah|yep|yup|sure|please|go ahead|do it|confirm|ok|okay|correct)\b", re.I)
+_NO_RE = re.compile(
+    r"\b(?:no|nope|nah|cancel|stop|never\s*mind|leave it|forget it|negative|abort)\b", re.I)
+_PENDING_REMOVE = None  # {"item": str, "expires_ms": int}
+
+
+def _det_intent_kind(t):
+    # Detect the intent class WITHOUT executing anything (the real handlers
+    # run once in _deterministic_intent after the confirm gate). Only
+    # MUTATING classes must not re-fire on question forms; read-only
+    # classes bypass the guard ("what time is it" trips the "is it"
+    # opener and must still supersede a pending confirm).
+    question = bool(_QUESTION_PREFIX_RE.search(t))
+    if _SHOP_ADD_RE.search(t):
+        return None if question else "shop_add"
+    if _SHOP_REMOVE_RE.search(t):
+        return None if question else "shop_remove"
+    if _TIMER_SET_RE.search(t):
+        return None if question else "timer_set"
+    if _TIMER_CANCEL_RE.search(t):
+        return None if question else "timer_cancel"
+    for rx in _TIME_RES:
+        if rx.search(t):
+            return "time"
+    for rx in _WEATHER_RES:
+        if rx.search(t):
+            return "weather"
+    for rx in _HEADLINE_RES:
+        if rx.search(t):
+            return "headlines"
+    return None
+
+
+def _arm_remove_confirm(item):
+    global _PENDING_REMOVE
+    _PENDING_REMOVE = {"item": item, "expires_ms": now_ms() + _CONFIRM_WINDOW_S * 1000}
+    _set_panel("shopping", {
+        "action": "remove", "item": item, "ok": True,
+        "pending": True, "confirm": True, "status": "confirm",
+    }, PANEL_HOLD_S["shopping_confirm"])
+    return f"Remove {item} from the shopping list?"
+
+
+def _pending_remove_gate(transcript):
+    # Runs before the deterministic layer in ask_ollama. Returns a spoken
+    # reply when this turn resolves the armed remove, else None to continue
+    # the normal flow. A fresh imperative supersedes the gate (new remove
+    # target re-arms; anything else drops it silently); unrelated speech
+    # keeps the gate armed until it expires. Bare yes/no with nothing
+    # armed never reaches the router (the 3B misroutes bare affirmations
+    # into tool calls).
+    global _PENDING_REMOVE
+    pend = _PENDING_REMOVE
+    if pend and now_ms() >= pend["expires_ms"]:
+        _PENDING_REMOVE = None
+        pend = None
+    t = " " + re.sub(r"[,.!]", " ", (transcript or "").strip()) + " "
+    if not pend:
+        if (_YES_RE.search(t) or _NO_RE.search(t)) and not _det_intent_kind(t):
+            return "Nothing to confirm."
+        return None
+    kind = _det_intent_kind(t)
+    if kind == "shop_remove":
+        item = _SHOP_REMOVE_RE.search(t).group(1).strip()
+        if 2 <= len(item) <= 64:
+            return _arm_remove_confirm(item)
+        _PENDING_REMOVE = None
+        return None
+    if kind:
+        _PENDING_REMOVE = None
+        return None
+    if _NO_RE.search(t):
+        _PENDING_REMOVE = None
+        return "Cancelled."
+    if _YES_RE.search(t):
+        _PENDING_REMOVE = None
+        return shopping_update("remove", pend["item"])
+    return None
+
 
 def _deterministic_intent(transcript):
     # Return a spoken reply when the transcript is an imperative that maps
@@ -566,7 +654,7 @@ def _deterministic_intent(transcript):
     if m and not question:
         item = m.group(1).strip()
         if 2 <= len(item) <= 64:
-            return shopping_update("remove", item)
+            return _arm_remove_confirm(item)
     m = _TIMER_SET_RE.search(t)
     if m and not question:
         label = (m.group(1) or "").strip()
@@ -626,6 +714,10 @@ def ask_ollama(transcript):
     # Deterministic imperative layer runs before any model: the 3B router
     # misfires on some phrasings and the chat fallback then improvised a
     # false "added" confirmation. Only unstructured turns reach the models.
+    gated = _pending_remove_gate(transcript)
+    if gated:
+        print(f"[ask] confirm-gate -> {gated[:72]}", flush=True)
+        return gated
     det = _deterministic_intent(transcript)
     if det:
         print(f"[ask] deterministic -> {det[:72]}", flush=True)
