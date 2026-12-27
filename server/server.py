@@ -528,7 +528,15 @@ _SHOP_REMOVE_RE = re.compile(
 _TIMER_SET_RE = re.compile(
     r"\b(?:set|start|create|begin)\s+"
     r"(?:a\s+|an\s+|the\s+|up\s+|another\s+)?"
+    r"(?:\d+(?:\.\d+)?\s+)?"  # "set a 5 second timer" -- digits are the
+                              # duration, never a name; server skips them
     r"([a-z]+(?:\s+[a-z]+){0,3}\s+)?(?:timer|countdown)\b", re.I)
+# "set a timer for 20 minutes" -- timer before the duration; the trailing
+# digits are skipped, extract_duration_seconds() reads them from the
+# transcript and overrides whatever seconds the model passes.
+_TIMER_SET_FOR_RE = re.compile(
+    r"\b(?:set|start|create|begin)\s+"
+    r"(?:a\s+|an\s+|the\s+)?(?:timer|countdown)\b\s+for\s+", re.I)
 _TIMER_CANCEL_RE = re.compile(
     r"\b(?:cancel|stop|clear|kill|remove)\s+"
     r"(?:the\s+|my\s+|a\s+)?"
@@ -553,6 +561,35 @@ _HEADLINE_RES = (
 )
 _QUESTION_PREFIX_RE = re.compile(r"\b(?:did|didn't|did not|have you|has it|is it)\b", re.I)
 
+# Knowledge-question detector. The 3B router misfires the NEAREST tool on
+# unknown intents (observed over and over: any general-knowledge question
+# -> get_headlines -> "Top headlines: ..."). Questions below must skip the
+# router and go straight to the chat model. Turns that mention a tool's
+# nouns are EXCLUDED ("what's on my shopping list", "how much time left?"):
+# they stay on the router path until real query tools exist, because the
+# chat model cannot see live state and would improvise an answer.
+_KNOWLEDGE_RES = (
+    re.compile(r"\bwho\s+(?:is|was|were|are|invented|wrote|won|made|said)\b", re.I),
+    re.compile(r"\bwhat\s+(?:is|are|was|were|did|do|does)\b", re.I),
+    re.compile(r"\bhow\s+(?:do|does|did|can|far|big|small|old|long|many|much|fast|tall|deep|high|wet|dry)\b", re.I),
+    re.compile(r"\bwhy\s+(?:is|are|do|does|did|was|were|the)\b", re.I),
+    re.compile(r"\bwhen\s+(?:is|was|are|were|did|do|does)\b", re.I),
+    re.compile(r"\bwhere\s+(?:is|was|are|were|did)\b", re.I),
+    re.compile(r"\btell\s+me\s+about\b", re.I),
+    re.compile(r"\b(?:explain|describe|define|translate)\b", re.I),
+    re.compile(r"\bmeaning\s+of\b", re.I),
+)
+_TOOL_NOUN_RE = re.compile(
+    r"\b(?:shopping|grocery|timers?|weather|forecast|temperature|news|headlines?|clock|the\s+time)\b", re.I)
+
+
+def _is_knowledge_question(transcript):
+    t = (transcript or "").lower()
+    for rx in _KNOWLEDGE_RES:
+        if rx.search(t):
+            return _TOOL_NOUN_RE.search(t) is None
+    return False
+
 # Remove-confirmation gate: whisper misheard "cereal"<->"serial" both
 # directions in one bench session and a misfired remove deleted real
 # reminders. Removes never leave without an explicit yes.
@@ -575,7 +612,7 @@ def _det_intent_kind(t):
         return None if question else "shop_add"
     if _SHOP_REMOVE_RE.search(t):
         return None if question else "shop_remove"
-    if _TIMER_SET_RE.search(t):
+    if _TIMER_SET_RE.search(t) or _TIMER_SET_FOR_RE.search(t):
         return None if question else "timer_set"
     if _TIMER_CANCEL_RE.search(t):
         return None if question else "timer_cancel"
@@ -655,9 +692,15 @@ def _deterministic_intent(transcript):
         item = m.group(1).strip()
         if 2 <= len(item) <= 64:
             return _arm_remove_confirm(item)
-    m = _TIMER_SET_RE.search(t)
+    m = _TIMER_SET_RE.search(t) or _TIMER_SET_FOR_RE.search(t)
     if m and not question:
-        label = (m.group(1) or "").strip()
+        label = (m.group(1) if m.groups() else "") or ""
+        words = label.split()
+        # "2 hour study timer" captures "hour study" -- drop the leading
+        # unit words, the extractor already read the duration.
+        while words and words[0] in _UNIT_WORDS:
+            words.pop(0)
+        label = " ".join(words)
         if label in _UNIT_WORDS:
             label = ""
         return execute_tool("start_timer", {"name": label}, transcript)
@@ -710,6 +753,13 @@ def _chat(msgs, model=None, with_tools=True):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _chat_fallback(msgs):
+    body = _chat(msgs, model=CHAT_MODEL, with_tools=False)
+    text = ((body.get("message") or {}).get("content") or "").strip()
+    print(f"[ask] chat_fallback content_len={len(text)}", flush=True)
+    return text or "Sorry, I did not catch that. Please try again."
+
+
 def ask_ollama(transcript):
     # Deterministic imperative layer runs before any model: the 3B router
     # misfires on some phrasings and the chat fallback then improvised a
@@ -722,20 +772,23 @@ def ask_ollama(transcript):
     if det:
         print(f"[ask] deterministic -> {det[:72]}", flush=True)
         return det
+    msgs = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": transcript}]
+    # Knowledge questions bypass the router entirely: llama3.2:3b fires the
+    # nearest tool (get_headlines) on unknown intents, so "who wrote Hamlet"
+    # came back as NPR's top news.
+    if _is_knowledge_question(transcript):
+        print(f"[ask] knowledge -> {CHAT_MODEL}", flush=True)
+        return _chat_fallback(msgs)
     # One model round: route to tools, then speak deterministic confirmations.
     # llama3.2:3b routes tools but its freeform text is unreliable (schema-JSON
     # junk, misrouted tool calls on greetings), so any turn with no tool call
     # falls through to the chat model for freeform speech.
-    msgs = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": transcript}]
     body = _chat(msgs)
     msg = body.get("message") or {}
     tool_calls = msg.get("tool_calls") or []
     print(f"[ask] tool_calls={len(tool_calls)} content_len={len(msg.get('content', ''))}", flush=True)
     if not tool_calls:
-        body = _chat(msgs, model=CHAT_MODEL, with_tools=False)
-        text = ((body.get("message") or {}).get("content") or "").strip()
-        print(f"[ask] chat_fallback content_len={len(text)}", flush=True)
-        return text or "Sorry, I did not catch that. Please try again."
+        return _chat_fallback(msgs)
     parts = []
     for call in tool_calls:
         fn = (call or {}).get("function") or {}
