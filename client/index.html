@@ -42,26 +42,69 @@
       height: 100%;
       pointer-events: none;
       opacity: 0;
-      background: radial-gradient(ellipse at center, rgba(57, 255, 20, 0) 42%, rgba(57, 255, 20, 0.28) 100%);
+      /* Full-screen phosphor wash; JS drives opacity from the mic RMS so
+         the screen breathes with the recorded voice while listening. */
+      background: radial-gradient(ellipse at center, rgba(57, 255, 20, 0.10) 0%, rgba(57, 255, 20, 0.16) 55%, rgba(57, 255, 20, 0.30) 100%);
       -webkit-transform: translateZ(0);
       transform: translateZ(0);
       will-change: opacity;
+    }
+    #listen {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      display: -webkit-flex;
+      display: flex;
+      -webkit-align-items: center;
+      align-items: center;
+      -webkit-justify-content: center;
+      justify-content: center;
+      pointer-events: none;
+      opacity: 0;
+      -webkit-transition: opacity 0.35s ease;
       transition: opacity 0.35s ease;
+      z-index: 5;
     }
-    #app.state-listening #glow {
+    #app.state-listening #listen {
       opacity: 1;
-      -webkit-animation: phosphorPulse 2.4s ease-in-out infinite;
-      animation: phosphorPulse 2.4s ease-in-out infinite;
     }
-    @-webkit-keyframes phosphorPulse {
-      0%   { opacity: 0.25; }
-      50%  { opacity: 0.95; }
-      100% { opacity: 0.25; }
+    .llabel {
+      font-size: 9vh;
+      line-height: 1;
+      letter-spacing: 6px;
+      color: #39ff14;
+      text-transform: uppercase;
+      white-space: nowrap;
     }
-    @keyframes phosphorPulse {
-      0%   { opacity: 0.25; }
-      50%  { opacity: 0.95; }
-      100% { opacity: 0.25; }
+    #saver {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      display: none;
+      pointer-events: none;
+      z-index: 5;
+    }
+    #saver.show {
+      display: block;
+    }
+    /* Screensaver text: opacity transitions run in CSS (compositor-only);
+       position jumps happen while invisible — never slid across the panel. */
+    #saverText {
+      position: absolute;
+      -webkit-transform: translate(-50%, -50%);
+      transform: translate(-50%, -50%);
+      font-size: 8vh;
+      line-height: 1;
+      letter-spacing: 5px;
+      color: #39ff14;
+      white-space: nowrap;
+      opacity: 0;
+      -webkit-transition: opacity 2.5s ease;
+      transition: opacity 2.5s ease;
     }
     #spinnerWrap {
       position: absolute;
@@ -119,6 +162,9 @@
       line-height: 1.5;
       letter-spacing: 1px;
       text-align: left;
+    }
+    #widgets.hide {
+      display: none;
     }
     #timerRow .timer {
       color: #57ff4a;
@@ -303,6 +349,8 @@
     <div id="panel"></div>
     <div id="alarm"></div>
     <div id="glow"></div>
+    <div id="listen"><div class="llabel">LISTENING</div></div>
+    <div id="saver"><div id="saverText">TAP TO TALK</div></div>
     <div id="spinnerWrap">
       <svg id="spinner" viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
         <circle cx="50" cy="50" r="38" fill="none" stroke="rgba(57,255,20,0.18)" stroke-width="5"/>
@@ -334,8 +382,12 @@
     var transcriptEl = document.getElementById("transcript");
     var replyEl = document.getElementById("reply");
     var timerRowEl = document.getElementById("timerRow");
+    var widgetsEl = document.getElementById("widgets");
     var panelEl = document.getElementById("panel");
     var alarmEl = document.getElementById("alarm");
+    var glowEl = document.getElementById("glow");
+    var saverEl = document.getElementById("saver");
+    var saverTextEl = document.getElementById("saverText");
     var ctx2d = canvas.getContext("2d");
 
     // Bench probes: last global error + slow render-loop state snapshot.
@@ -345,7 +397,10 @@
 
     var SILENCE_THRESHOLD = 0.02;
     var SILENCE_MS = 1400;
-    var MIN_RECORD_MS = 500;
+    // Grace after tap: auto-stop may not fire (even on pure silence) until
+    // at least this much listening has passed — gives a tongue-tied user
+    // time to start talking. A tap still stops immediately.
+    var LISTEN_MIN_MS = 3000;
     var STOP_TIMEOUT_MS = 1500;
     var XHR_TIMEOUT_MS = 60000;
 
@@ -374,15 +429,23 @@
     // voice-screen look) animates while KAREN speaks
     // (driven by native TTS utterance events; WebAudio cannot sample the
     // native audio stream), otherwise the screen rests on a static glowing
-    // flat line that dips to black briefly every 3 min to fight burn-in.
-    var BURN_CYCLE_MS = 180000;
-    var BURN_DIP_MS = 6000;
+    // flat line. Centered visuals (panel text, LISTENING, wait spinner) get
+    // a canvas blur band under them (drawImage pyramid — backdrop-filter
+    // does not exist in WebView 43), and after 5 untouched minutes the
+    // line yields to a "TAP TO TALK" screensaver that slowly dips to black
+    // and re-appears in a new random position (burn-in protection via
+    // relocation + dark duty, replacing the old 3-min dip).
     var SPEAK_DRAW_MS = 33;
+    var SAVER_DELAY_MS = 300000;
+    var SAVER_HOLD_MS = 5000;
+    var SAVER_FADE_MS = 2500;
+    var GLOW_FLOOR = 0.05;
+    var GLOW_GAIN = 3.0;
     var karenSpeaking = false;
     var karenSpeechSeq = -1;
     var ttsWatchdog = null;
     var lastDrawKind = "";
-    var lastDrawKey = -1;
+    var lastOverlay = "";
     var lastSpeakDrawMs = 0;
     var lastSpokenText = "";
     var speakPlan = null;
@@ -390,6 +453,14 @@
     var speakSeen = false;
     var burst = null;
     var dbgRebuilds = 0;
+    var lastRms = 0;
+    var glowOp = 0;
+    var lastGlowWritten = -1;
+    var saverActive = false;
+    var saverPhase = "";
+    var saverTimer = null;
+    var lastActivityMs = Date.now();
+    var tapEpochMs = 0;
 
     function setVisualState(state) {
       appEl.className = "state-" + state;
@@ -418,13 +489,45 @@
       canvas.height = Math.max(1, rect.height | 0);
     }
 
-    // 1 during most of the cycle; eases to 0 and back over BURN_DIP_MS once
-    // every BURN_CYCLE_MS (sin arc = symmetric 3 s fade-out, 3 s fade-in).
-    function lineBrightness(now) {
-      var t = now % BURN_CYCLE_MS;
-      if (t >= BURN_DIP_MS) return 1;
-      var u = t / BURN_DIP_MS;
-      return 1 - Math.sin(Math.PI * u);
+    // Blur band: the resting line must read as defocused and dim under any
+    // centered visual (panel text / LISTENING / wait spinner). backdrop-filter
+    // does not exist in WebView 43, so the band is composited on-canvas:
+    // copy the band, shrink it 8x and re-expand it (GPU blits, no per-pixel
+    // filters), then dim + re-composite. The line lives at vertical center —
+    // entirely inside the band — so the band edges sit in black and the seam
+    // is invisible. Band strength (dim level) varies by overlay.
+    var blurBig = null;
+    var blurSmall = null;
+    var BLUR_DIM = { listen: 0.45, panel: 0.62, spin: 0.55 };
+
+    function paintBlur(overlay) {
+      var w = canvas.width;
+      var bandH = Math.round(canvas.height * 0.50);
+      if (bandH < 8) return;
+      var bandY = Math.round((canvas.height - bandH) / 2);
+      var sw = Math.max(1, w >> 3);
+      var sh = Math.max(1, bandH >> 3);
+      if (!blurBig || blurBig.width !== w || blurBig.height !== bandH) {
+        blurBig = document.createElement("canvas");
+        blurBig.width = w;
+        blurBig.height = bandH;
+        blurSmall = document.createElement("canvas");
+        blurSmall.width = sw;
+        blurSmall.height = sh;
+      }
+      var s = blurSmall.getContext("2d");
+      s.imageSmoothingEnabled = true;
+      s.clearRect(0, 0, sw, sh);
+      s.drawImage(canvas, 0, bandY, w, bandH, 0, 0, sw, sh);
+      var b = blurBig.getContext("2d");
+      b.globalAlpha = 1;
+      b.fillStyle = "#000000";
+      b.fillRect(0, 0, w, bandH);
+      b.globalAlpha = BLUR_DIM[overlay] || 0.55;
+      b.imageSmoothingEnabled = true;
+      b.drawImage(blurSmall, 0, 0, sw, sh, 0, 0, w, bandH);
+      b.globalAlpha = 1;
+      ctx2d.drawImage(blurBig, 0, bandY);
     }
 
     function paintBlack() {
@@ -442,18 +545,17 @@
       ctx2d.stroke();
     }
 
-    function drawFlatLine(brightness) {
+    function drawFlatLine() {
       var w = canvas.width;
       var mid = Math.round(canvas.height / 2) + 0.5;
       paintBlack();
-      if (isSending) return;
       function path() {
         ctx2d.moveTo(0, mid);
         ctx2d.lineTo(w, mid);
       }
-      glowStroke(path, "rgba(57,255,20," + (0.13 * brightness).toFixed(3) + ")", 10);
-      glowStroke(path, "rgba(57,255,20," + (0.30 * brightness).toFixed(3) + ")", 5);
-      glowStroke(path, "rgba(57,255,20," + (0.92 * brightness).toFixed(3) + ")", 3.5);
+      glowStroke(path, "rgba(57,255,20,0.130)", 10);
+      glowStroke(path, "rgba(57,255,20,0.300)", 5);
+      glowStroke(path, "rgba(57,255,20,0.920)", 3.5);
     }
 
     // Show-faithful voice wave: sharp triangle spikes take shape in place
@@ -523,7 +625,7 @@
       return { text: text, items: items, lastEnd: t };
     }
 
-    function drawSpeakWave(now, brightness) {
+    function drawSpeakWave(now) {
       var w = canvas.width;
       var h = canvas.height;
       var mid = h / 2;
@@ -541,7 +643,7 @@
         b = burst;
       }
       paintBlack();
-      var base = h * 0.30 * brightness;
+      var base = h * 0.30;
       var envT = b ? Math.max(0, Math.min((now - b.t0) / b.atk, (b.t1 - now) / b.rel, 1)) : 0;
       var x, amp, y;
       function path() {
@@ -560,14 +662,13 @@
           else ctx2d.lineTo(x, y);
         }
       }
-      glowStroke(path, "rgba(57,255,20," + (0.13 * brightness).toFixed(3) + ")", 10);
-      glowStroke(path, "rgba(57,255,20," + (0.30 * brightness).toFixed(3) + ")", 5);
-      glowStroke(path, "rgba(57,255,20," + (0.92 * brightness).toFixed(3) + ")", 3.5);
+      glowStroke(path, "rgba(57,255,20,0.130)", 10);
+      glowStroke(path, "rgba(57,255,20,0.300)", 5);
+      glowStroke(path, "rgba(57,255,20,0.920)", 3.5);
       if (window.__karenDbg) { // same-frame bench telemetry (needs ?debug=1 to exist)
         window.__karenDbg.envT = Math.round(envT * 100) / 100;
         window.__karenDbg.span = b ? b.t1 - b.t0 : -1;
         window.__karenDbg.ampPx = Math.round(base * envT);
-        window.__karenDbg.bright = Math.round(brightness * 100) / 100;
         window.__karenDbg.drawAge = b ? now - b.t0 : -1;
       }
     }
@@ -582,9 +683,10 @@
         sumSq += norm * norm;
       }
       var rms = Math.sqrt(sumSq / timeData.length);
+      lastRms = rms;
       if (rms < SILENCE_THRESHOLD) {
         if (!silenceStartMs) silenceStartMs = Date.now();
-        if ((Date.now() - recordStartMs) > MIN_RECORD_MS && (Date.now() - silenceStartMs) >= SILENCE_MS) {
+        if ((Date.now() - recordStartMs) >= LISTEN_MIN_MS && (Date.now() - silenceStartMs) >= SILENCE_MS) {
           stopRecording("SILENCE");
         }
       } else {
@@ -592,16 +694,33 @@
       }
     }
 
+    // The listening glow rides the recorded voice: opacity follows the mic
+    // RMS (floored so the screen never goes fully dim), eased per frame.
+    function updateGlow() {
+      var target = 0;
+      if (!saverActive && !isStopping && appEl.className === "state-listening") {
+        target = Math.min(1, GLOW_FLOOR + lastRms * GLOW_GAIN);
+      }
+      glowOp += (target - glowOp) * 0.25;
+      if (Math.abs(target - glowOp) < 0.004) glowOp = target;
+      var v = Math.round(glowOp * 100) / 100;
+      if (v !== lastGlowWritten) {
+        lastGlowWritten = v;
+        glowEl.style.opacity = v;
+      }
+    }
+
     function renderLoop() {
       var now = Date.now();
-      var brightness = lineBrightness(now);
-      if (karenSpeaking) brightness = 1; // the burn-in dip must never dim the speaking wave; the next idle dip cycle finishes it
-      var key = Math.round(brightness * 48);
       if (DEBUG && (!window.__karenDbg || now - window.__karenDbg.ms > 250)) {
         window.__karenDbg = {
           ms: now,
           speaking: karenSpeaking,
           kind: lastDrawKind,
+          overlay: lastOverlay,
+          saver: saverActive,
+          rms: Math.round(lastRms * 1000) / 1000,
+          glow: Math.round(glowOp * 100) / 100,
           planLen: speakPlan ? speakPlan.items.length : -1,
           planIdx: planIdx,
           lastText: lastSpokenText,
@@ -610,14 +729,24 @@
           burstAge: burst ? now - burst.t0 : -1
         };
       }
-      if (appEl.className === "state-sending") {
-        // Wait spinner active: the wave stays hidden (blank panel) until
-        // the state leaves sending.
-        speakSeen = false;
-        if (lastDrawKind !== "hidden") {
-          lastDrawKind = "hidden";
-          lastDrawKey = -1;
+      if (!saverActive && !alarmActive && !karenSpeaking && !isListening && !isStopping && !isSending &&
+          appEl.className === "state-idle" && now - lastActivityMs >= SAVER_DELAY_MS) {
+        engageSaver();
+      }
+      if (saverActive) {
+        if (lastDrawKind !== "saver") {
+          lastDrawKind = "saver";
           paintBlack();
+        }
+      } else if (appEl.className === "state-sending") {
+        // Wait spinner active (Joey's change of mind): the resting line
+        // stays and reads defocused behind the spinner.
+        speakSeen = false;
+        if (lastDrawKind !== "flat" || lastOverlay !== "spin") {
+          lastDrawKind = "flat";
+          lastOverlay = "spin";
+          drawFlatLine();
+          paintBlur("spin");
         }
       } else if (karenSpeaking) {
         if (!speakSeen || !speakPlan || speakPlan.text !== lastSpokenText) {
@@ -629,19 +758,91 @@
         }
         if (now - lastSpeakDrawMs >= SPEAK_DRAW_MS) {
           lastSpeakDrawMs = now;
-          drawSpeakWave(now, brightness);
+          drawSpeakWave(now);
           lastDrawKind = "speak";
+        }
+        if (panelEl.className === "show") {
+          paintBlur("panel"); // panel text must not sit on a crisp wave
         }
       } else {
         speakSeen = false;
-        if (lastDrawKind !== "flat" || key !== lastDrawKey) {
+        var overlay = panelEl.className === "show" ? "panel" :
+          (appEl.className === "state-listening" ? "listen" : "");
+        if (lastDrawKind !== "flat" || lastOverlay !== overlay) {
           lastDrawKind = "flat";
-          lastDrawKey = key;
-          drawFlatLine(brightness);
+          lastOverlay = overlay;
+          drawFlatLine();
+          if (overlay) {
+            paintBlur(overlay);
+          }
         }
       }
+      updateGlow();
       pollRms();
       requestAnimationFrame(renderLoop);
+    }
+
+    // Screensaver: after 5 untouched idle minutes the resting line yields
+    // to "TAP TO TALK". The label holds at one spot, slowly dips to black,
+    // then slowly re-appears somewhere new — relocation + dark duty do the
+    // burn-in work the old 3-min dip did. Any tap re-arms the timer.
+    function saverPick() {
+      saverTextEl.style.left = (20 + Math.random() * 60).toFixed(1) + "%";
+      saverTextEl.style.top = (24 + Math.random() * 44).toFixed(1) + "%";
+    }
+
+    function saverStep() {
+      if (!saverActive) return;
+      if (saverPhase === "hold") {
+        saverPhase = "dip";
+        saverTextEl.style.opacity = "0";
+        saverTimer = setTimeout(saverStep, SAVER_FADE_MS + 400);
+      } else {
+        saverPhase = "hold";
+        saverPick();
+        saverTextEl.style.opacity = "1";
+        saverTimer = setTimeout(saverStep, SAVER_HOLD_MS + SAVER_FADE_MS);
+      }
+    }
+
+    function engageSaver() {
+      saverActive = true;
+      saverPhase = "hold";
+      if (saverTimer) {
+        clearTimeout(saverTimer);
+        saverTimer = null;
+      }
+      panelEl.className = "";
+      saverPick();
+      saverEl.className = "show";
+      widgetsEl.className = "hide";
+      // One frame between the display flip and the opacity write, so the
+      // first appearance fades in instead of popping.
+      requestAnimationFrame(function () {
+        if (saverActive) {
+          saverTextEl.style.opacity = "1";
+        }
+      });
+      saverTimer = setTimeout(saverStep, SAVER_HOLD_MS + SAVER_FADE_MS);
+      lastDrawKind = ""; // force the black paint next frame
+    }
+
+    function exitSaver() {
+      if (!saverActive) return;
+      saverActive = false;
+      if (saverTimer) {
+        clearTimeout(saverTimer);
+        saverTimer = null;
+      }
+      saverEl.className = "";
+      saverTextEl.style.opacity = "0";
+      widgetsEl.className = "";
+      lastDrawKind = "";
+    }
+
+    function touch() {
+      lastActivityMs = Date.now();
+      if (saverActive) exitSaver();
     }
 
     function cleanupAudio() {
@@ -762,6 +963,7 @@
 
     function speakReply(text) {
       if (!text) return;
+      lastActivityMs = Date.now(); // a completed turn counts as activity
       lastSpokenText = String(text);
       try {
         if (window.KarenTTS && window.KarenTTS.speak) {
@@ -842,6 +1044,7 @@
         cleanupAudio();
         setStatus(label);
         setVisualState(nextVisual || "idle");
+        lastActivityMs = Date.now();
         scheduleIdle(4000);
       }
 
@@ -1008,6 +1211,10 @@
     }
 
     appEl.addEventListener("click", function () {
+      touch();
+      // Panels armed before this tap are stale for the new prompt; a panel
+      // the server arms AFTER the tap (a fresh set_ms) still shows.
+      tapEpochMs = Date.now();
       if (alarmActive) {
         acknowledgeAlarm();
         return;
@@ -1070,7 +1277,10 @@
     var panelBuiltKey = null;
 
     function showPanel(p) {
-      var fresh = p && p.kind && p.until_ms && p.until_ms > Date.now();
+      // tapEpochMs gate: visuals clear on a tap for a new prompt; only a
+      // panel the server arms after that tap (set_ms newer) re-shows.
+      var fresh = p && p.kind && p.until_ms && p.until_ms > Date.now() &&
+        (!tapEpochMs || (p.set_ms || 0) > tapEpochMs);
       panelEl.className = fresh ? "show" : "";
       if (!fresh) {
         return;
@@ -1147,6 +1357,7 @@
     var alarmCtx = null;
 
     function startAlarm(names) {
+      exitSaver(); // the alarm outranks and outlives the saver
       var i;
       for (i = 0; i < names.length; i++) {
         if (alarmNames.indexOf(String(names[i])) < 0) {
@@ -1201,6 +1412,7 @@
     function acknowledgeAlarm() {
       alarmActive = false;
       alarmNames = [];
+      touch(); // the ack tap re-arms the saver timer
       if (alarmCycleTimer) {
         clearTimeout(alarmCycleTimer);
         alarmCycleTimer = null;
@@ -1289,7 +1501,6 @@
     window.addEventListener("resize", function () {
       resizeCanvas();
       lastDrawKind = "";
-      lastDrawKey = -1;
     });
     resizeCanvas();
     renderLoop();
