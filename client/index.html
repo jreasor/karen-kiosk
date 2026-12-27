@@ -338,6 +338,11 @@
     var alarmEl = document.getElementById("alarm");
     var ctx2d = canvas.getContext("2d");
 
+    // Bench probes: last global error + slow render-loop state snapshot.
+    window.__karenErr = null;
+    window.onerror = function (m) { window.__karenErr = String(m); };
+    window.__karenDbg = null;
+
     var SILENCE_THRESHOLD = 0.02;
     var SILENCE_MS = 1400;
     var MIN_RECORD_MS = 500;
@@ -379,6 +384,12 @@
     var lastDrawKind = "";
     var lastDrawKey = -1;
     var lastSpeakDrawMs = 0;
+    var lastSpokenText = "";
+    var speakPlan = null;
+    var planIdx = 0;
+    var speakSeen = false;
+    var burst = null;
+    var dbgRebuilds = 0;
 
     function setVisualState(state) {
       appEl.className = "state-" + state;
@@ -445,32 +456,104 @@
       glowStroke(path, "rgba(57,255,20," + (0.92 * brightness).toFixed(3) + ")", 3.5);
     }
 
-    // Speech envelope: two slow LFOs multiplied with a gate that drops out
-    // briefly (word pauses). The wave itself is the show's voice-screen
-    // zigzag: sharp triangle peaks and valleys — near-vertical rises,
-    // pointy vertices, no curves (triWave period ≈ 133 px, full-period
-    // rise ≈ 324 px at peak envelope → nearly vertical sides).
+    // Show-faithful voice wave: sharp triangle spikes take shape in place
+    // (no left-to-right scroll), live only in a central band — the screen
+    // edges keep the flat line — and the tallest part of each burst sits
+    // at a random spot. Word gaps collapse briefly; sentence punctuation
+    // parks the whole line near-flat. Timing is guided by the reply text
+    // when it is known (the page cannot sample the native TTS audio), so
+    // the structure roughly tracks what Karen is actually saying; with
+    // no text known the bursts are pure ad-hoc.
     function triWave(p) {
       p = p % 4;
       if (p < 0) p += 4;
       return p < 1 ? p : p < 3 ? 2 - p : p - 4;
     }
 
+    function burstGeom(t0, t1, atk, rel) {
+      var w = canvas.width;
+      var lo = w * 0.14;
+      var hi = w * 0.86;
+      var wide = hi - lo;
+      var span = wide * (0.28 + Math.random() * 0.44);
+      var x0 = lo + Math.random() * (wide - span);
+      return {
+        t0: t0, t1: t1, atk: atk, rel: rel,
+        x0: x0, x1: x0 + span,
+        peakX: x0 + span * (0.30 + Math.random() * 0.40),
+        phase: Math.random() * 4,
+        modF: 0.004 + Math.random() * 0.005,
+        modP: Math.random() * 6.28
+      };
+    }
+
+    // Words become bursts (~88 ms/char, matching the watchdog estimate);
+    // sentence enders add a long flat stretch with a random peak spot
+    // per burst.
+    function buildSpeechPlan(text, t0) {
+      var items = [];
+      if (!text) return { text: text, items: items, lastEnd: t0 };
+      var charMs = 88;
+      var t = t0 + 120;
+      var seg = "";
+      function pushWord(w) {
+        var dur = Math.max(100, w.length * charMs * (0.8 + Math.random() * 0.4));
+        items.push(burstGeom(t, t + dur, 60, 100));
+        t += dur + 50 + Math.random() * 180;
+      }
+      function flush(long) {
+        if (!seg) return;
+        var words = seg.split(" ");
+        var i;
+        for (i = 0; i < words.length; i++) {
+          if (words[i]) pushWord(words[i]);
+        }
+        t += long ? (330 + Math.random() * 400) : 0;
+        seg = "";
+      }
+      var i, c;
+      for (i = 0; i < text.length; i++) {
+        c = text.charAt(i);
+        if (".!?…".indexOf(c) >= 0 || c === "\n") flush(true);
+        else seg += c;
+      }
+      flush(false);
+      return { text: text, items: items, lastEnd: t };
+    }
+
     function drawSpeakWave(now, brightness) {
       var w = canvas.width;
       var h = canvas.height;
       var mid = h / 2;
-      var s1 = 0.55 + 0.45 * Math.sin(now * 0.0021 + Math.sin(now * 0.00031) * 2.6);
-      var s2 = 0.70 + 0.30 * Math.sin(now * 0.00077 + 1.3);
-      var pause = Math.sin(now * 0.00063) > -0.55 ? 1 : 0.12;
-      var alpha = Math.max(0.06, s1 * s2 * pause) * brightness;
+      var b = null;
+      if (speakPlan && speakPlan.items.length && now <= speakPlan.lastEnd + 250) {
+        var items = speakPlan.items;
+        while (planIdx < items.length && items[planIdx].t1 < now) planIdx++;
+        var it = items[planIdx];
+        if (it && now >= it.t0) b = it;
+      } else {
+        if (!burst || now > burst.tEnd) {
+          burst = burstGeom(now, now + 150 + Math.random() * 280, 60, 110);
+          burst.tEnd = burst.t1 + 90 + Math.random() * 260;
+        }
+        b = burst;
+      }
       paintBlack();
-      var ampBase = h * 0.30 * alpha;
+      var base = h * 0.30 * brightness;
+      var envT = b ? Math.max(0, Math.min((now - b.t0) / b.atk, (b.t1 - now) / b.rel, 1)) : 0;
       var x, amp, y;
       function path() {
         for (x = 0; x < w; x += 3) {
-          amp = ampBase * (0.72 + 0.28 * Math.sin(x * 0.0042 + now * 0.0011));
-          y = mid + triWave(x * 0.030 - now * 0.010) * amp;
+          amp = 0;
+          if (envT > 0.02 && x >= b.x0 && x <= b.x1) {
+            var rise = (x - b.x0) / (b.peakX - b.x0);
+            var fall = (b.x1 - x) / (b.x1 - b.peakX);
+            var envX = Math.min(rise, fall);
+            if (envX > 0) {
+              amp = base * envT * envX * (0.60 + 0.40 * Math.sin(x * b.modF + b.modP));
+            }
+          }
+          y = mid + triWave(x * 0.088 + (b ? b.phase : 0)) * amp;
           if (x === 0) ctx2d.moveTo(x, y);
           else ctx2d.lineTo(x, y);
         }
@@ -478,6 +561,13 @@
       glowStroke(path, "rgba(57,255,20," + (0.13 * brightness).toFixed(3) + ")", 10);
       glowStroke(path, "rgba(57,255,20," + (0.30 * brightness).toFixed(3) + ")", 5);
       glowStroke(path, "rgba(57,255,20," + (0.92 * brightness).toFixed(3) + ")", 3.5);
+      if (window.__karenDbg) { // same-frame bench telemetry (needs ?debug=1 to exist)
+        window.__karenDbg.envT = Math.round(envT * 100) / 100;
+        window.__karenDbg.span = b ? b.t1 - b.t0 : -1;
+        window.__karenDbg.ampPx = Math.round(base * envT);
+        window.__karenDbg.bright = Math.round(brightness * 100) / 100;
+        window.__karenDbg.drawAge = b ? now - b.t0 : -1;
+      }
     }
 
     function pollRms() {
@@ -503,25 +593,50 @@
     function renderLoop() {
       var now = Date.now();
       var brightness = lineBrightness(now);
+      if (karenSpeaking) brightness = 1; // the burn-in dip must never dim the speaking wave; the next idle dip cycle finishes it
       var key = Math.round(brightness * 48);
+      if (DEBUG && (!window.__karenDbg || now - window.__karenDbg.ms > 250)) {
+        window.__karenDbg = {
+          ms: now,
+          speaking: karenSpeaking,
+          kind: lastDrawKind,
+          planLen: speakPlan ? speakPlan.items.length : -1,
+          planIdx: planIdx,
+          lastText: lastSpokenText,
+          planText: speakPlan ? speakPlan.text : null,
+          rebuilds: dbgRebuilds,
+          burstAge: burst ? now - burst.t0 : -1
+        };
+      }
       if (appEl.className === "state-sending") {
         // Wait spinner active: the wave stays hidden (blank panel) until
         // the state leaves sending.
+        speakSeen = false;
         if (lastDrawKind !== "hidden") {
           lastDrawKind = "hidden";
           lastDrawKey = -1;
           paintBlack();
         }
       } else if (karenSpeaking) {
+        if (!speakSeen || !speakPlan || speakPlan.text !== lastSpokenText) {
+          dbgRebuilds++;
+          speakSeen = true;
+          speakPlan = buildSpeechPlan(lastSpokenText, now);
+          planIdx = 0;
+          burst = null;
+        }
         if (now - lastSpeakDrawMs >= SPEAK_DRAW_MS) {
           lastSpeakDrawMs = now;
           drawSpeakWave(now, brightness);
           lastDrawKind = "speak";
         }
-      } else if (lastDrawKind !== "flat" || key !== lastDrawKey) {
-        lastDrawKind = "flat";
-        lastDrawKey = key;
-        drawFlatLine(brightness);
+      } else {
+        speakSeen = false;
+        if (lastDrawKind !== "flat" || key !== lastDrawKey) {
+          lastDrawKind = "flat";
+          lastDrawKey = key;
+          drawFlatLine(brightness);
+        }
       }
       pollRms();
       requestAnimationFrame(renderLoop);
@@ -645,6 +760,7 @@
 
     function speakReply(text) {
       if (!text) return;
+      lastSpokenText = String(text);
       try {
         if (window.KarenTTS && window.KarenTTS.speak) {
           window.KarenTTS.speak(String(text));
@@ -1070,6 +1186,7 @@
         }
         try {
           if (window.KarenTTS && window.KarenTTS.speak) {
+            lastSpokenText = spoken;
             window.KarenTTS.speak(spoken);
             karenSpeaking = true;
             armTtsWatchdog(spoken);
