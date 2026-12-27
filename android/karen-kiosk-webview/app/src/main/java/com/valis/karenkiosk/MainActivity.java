@@ -14,6 +14,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.util.TypedValue;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
@@ -27,6 +28,7 @@ import android.widget.TextView;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -46,6 +48,7 @@ public class MainActivity extends Activity {
     private WebView webView;
     private TextToSpeech tts;
     private boolean ttsReady;
+    private final AtomicInteger ttsSeq = new AtomicInteger(0);
 
     private LinearLayout loadingBox;
     private TextView loadingSpinner;
@@ -83,6 +86,27 @@ public class MainActivity extends Activity {
                     ttsReady = res != TextToSpeech.LANG_MISSING_DATA
                         && res != TextToSpeech.LANG_NOT_SUPPORTED;
                 }
+            }
+        });
+
+        // Report speech start/end to the page so its wave reacts to Karen's
+        // voice (the WebView's WebAudio cannot sample native TTS output).
+        // Utterance IDs are sequence-tagged: a QUEUE_FLUSH'd utterance's
+        // onDone must not clear the speaking flag of its replacement.
+        tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+            @Override
+            public void onStart(String utteranceId) {
+                pushTtsState(utteranceId, true);
+            }
+
+            @Override
+            public void onDone(String utteranceId) {
+                pushTtsState(utteranceId, false);
+            }
+
+            @Override
+            public void onError(String utteranceId) {
+                pushTtsState(utteranceId, false);
             }
         });
 
@@ -347,7 +371,10 @@ public class MainActivity extends Activity {
         if (!ttsReady || text == null || text.length() == 0) {
             return;
         }
-        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null);
+        int seq = ttsSeq.incrementAndGet();
+        // The four-arg speak() is API-21+; this build's minSdk is 21.
+        Bundle params = new Bundle();
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, params, "u" + seq);
     }
 
     @JavascriptInterface
@@ -355,6 +382,33 @@ public class MainActivity extends Activity {
         if (tts != null) {
             tts.stop();
         }
+    }
+
+    private void pushTtsState(String utteranceId, boolean speaking) {
+        int seq = 0;
+        if (utteranceId != null && utteranceId.length() > 1 && utteranceId.charAt(0) == 'u') {
+            try {
+                seq = Integer.parseInt(utteranceId.substring(1));
+            } catch (NumberFormatException e) {
+                return;
+            }
+        } else {
+            return;
+        }
+        final int fSeq = seq;
+        final boolean fSpeaking = speaking;
+        if (webView == null) {
+            return;
+        }
+        webView.post(new Runnable() {
+            @Override
+            public void run() {
+                if (webView != null) {
+                    webView.evaluateJavascript(
+                        "window.__karenTts && window.__karenTts(" + fSeq + "," + fSpeaking + ")", null);
+                }
+            }
+        });
     }
 
     @Override
