@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
 import os
+import time
 import subprocess
 import threading
 
@@ -52,12 +53,23 @@ _JOB_SEQ = [0]
 
 
 def _worker_remove(opid, item):
-    try:
-        status = remove_item(item)
-        if status == "removed:0":
-            status = "not_found"
-    except Exception as exc:
-        status = f"error:{str(exc)[:120]}"
+    # AppleScript exceptions (the "Can't make {reminder id ...}" class) hit
+    # when the matched reminder is freshly created and not yet materialized
+    # by iCloud sync. Retry those; "removed:0" (item genuinely absent) does
+    # not deserve retries.
+    attempts = 0
+    status = None
+    while attempts < 3:
+        attempts += 1
+        try:
+            status = remove_item(item)
+            break
+        except Exception as exc:
+            status = f"error:{str(exc)[:120]}"
+            if attempts < 3:
+                time.sleep(20)
+    if status == "removed:0":
+        status = "not_found"
     with _JOBS_LOCK:
         _JOBS[opid] = status
 
@@ -91,25 +103,41 @@ def list_exists():
     return run_osascript(script, timeout=60) == "yes"
 
 
+def _firstcap(text):
+    # Joey's list convention: each word starts with a capital letter.
+    return " ".join(w[:1].upper() + w[1:] for w in str(text).split() if w)
+
+
 def add_item(item):
     script = (
         f'tell application "Reminders" to tell list "{_as_quote(LIST_NAME)}" '
-        f'to make new reminder with properties {{name:"{_as_quote(item)}"}}'
+        f'to make new reminder with properties {{name:"{_as_quote(_firstcap(item))}"}}'
     )
     run_osascript(script, timeout=60)
     return "added"
 
 
 def remove_item(item):
-    # Single scan: materialize matches once, count, delete the references.
-    # iCloud materialization of the huge Shopping list measured ~58 s, so the
-    # timeout must comfortably exceed it.
+    # Single scan: materialize matches once, then delete per-reference inside
+    # try (a bulk `delete matches` can choke on just-created, not-yet-
+    # materialized reminders -- e.g. add/remove of the same item seconds
+    # apart: "Can't make {reminder id ...} into type ..."). iCloud
+    # materialization of the huge Shopping list measured ~58 s, so the
+    # timeout must comfortably exceed it. Returns actual deletes; if the
+    # scan matched n but nothing deleted, surface that as RuntimeError.
     script = (
         f'tell application "Reminders"\n'
         f'    set matches to (every reminder of list "{_as_quote(LIST_NAME)}" whose name is "{_as_quote(item)}")\n'
         f'    set n to count of matches\n'
-        f'    delete matches\n'
-        f'    return n\n'
+        f'    set d to 0\n'
+        f'    repeat with r in matches\n'
+        f'        try\n'
+        f'            delete contents of r\n'
+        f'            set d to d + 1\n'
+        f'        end try\n'
+        f'    end repeat\n'
+        f'    if n > 0 and d = 0 then error "matched " & n & " but deleted 0"\n'
+        f'    return d\n'
         f'end tell'
     )
     removed = int(run_osascript(script, timeout=120) or "0")
