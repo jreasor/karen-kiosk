@@ -142,9 +142,18 @@
     }
     #panel {
       position: absolute;
-      top: 30%;
+      top: 0;
       left: 0;
       right: 0;
+      height: 100%;
+      display: -webkit-flex;
+      display: flex;
+      -webkit-flex-direction: column;
+      flex-direction: column;
+      -webkit-align-items: center;
+      align-items: center;
+      -webkit-justify-content: center;
+      justify-content: center;
       text-align: center;
       pointer-events: none;
       opacity: 0;
@@ -153,25 +162,14 @@
     }
     #panel.show {
       opacity: 1;
-      -webkit-animation: panelPulse 3.2s ease-in-out infinite;
-      animation: panelPulse 3.2s ease-in-out infinite;
     }
-    /* Burn-in discipline, same contract as the boot screen: hold bright,
-       dip briefly to zero, recover. Panels also auto-expire server-side. */
-    @-webkit-keyframes panelPulse {
-      0%, 82% { opacity: 1; }
-      90%     { opacity: 0.05; }
-      97%, 100% { opacity: 1; }
-    }
-    @keyframes panelPulse {
-      0%, 82% { opacity: 1; }
-      90%     { opacity: 0.05; }
-      97%, 100% { opacity: 1; }
-    }
+    /* No pulse: panels hold static and the server expires them (<=180 s),
+       then the idle wave returns; burn-in is handled by expiry, not flicker.
+       Sizing is vh-based so the content centers and fits the landscape screen. */
     .picon {
-      width: 52vw;
-      height: 26vw;
-      margin: 0 auto 3vh auto;
+      width: 46vh;
+      height: 23vh;
+      margin: 0 auto 2vh auto;
       display: block;
       stroke: #39ff14;
       fill: none;
@@ -180,7 +178,7 @@
       stroke-linejoin: round;
     }
     .pclock {
-      font-size: 21vw;
+      font-size: 34vh;
       line-height: 1;
       color: #39ff14;
     }
@@ -196,28 +194,28 @@
       50% { opacity: 0.25; }
     }
     .pclock .pap {
-      font-size: 8vw;
+      font-size: 12vh;
       color: #2fbb2f;
-      margin-left: 2vw;
+      margin-left: 2vh;
     }
     .pbig {
-      font-size: 30vw;
+      font-size: 34vh;
       line-height: 1;
       color: #39ff14;
     }
     .pword {
-      font-size: 8vw;
+      font-size: 10vh;
       letter-spacing: 3px;
       color: #8aff7a;
       margin-top: 1vh;
     }
     .ptemp {
-      font-size: 14vw;
+      font-size: 20vh;
       line-height: 1.1;
       color: #39ff14;
     }
     .ptext {
-      font-size: 6vw;
+      font-size: 9vh;
       letter-spacing: 2px;
       color: #2fbb2f;
       margin-top: 2vh;
