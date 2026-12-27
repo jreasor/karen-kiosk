@@ -104,6 +104,7 @@ WEATHER_LAT = os.environ.get("KAREN_LAT", "45.52")
 WEATHER_LON = os.environ.get("KAREN_LON", "-122.68")
 FEED_URL = os.environ.get("KAREN_FEED_URL", "https://feeds.npr.org/1001/rss.xml")
 REMINDERS_URL = os.environ.get("KAREN_REMINDERS_URL", "")
+REMINDERS_TOKEN = os.environ.get("KAREN_BRIDGE_TOKEN", "")
 
 CACHE_TTL_S = 600
 
@@ -304,14 +305,26 @@ def headlines_now():
     return titles
 
 
+def _bridge_headers():
+    headers = {"Content-Type": "application/json"}
+    if REMINDERS_TOKEN:
+        headers["X-Karen-Token"] = REMINDERS_TOKEN
+    return headers
+
+
 def _poll_shopping_job(opid, last_op):
     base = REMINDERS_URL.rsplit("/", 1)[0] + "/result/"
+    req = urllib.request.Request(
+        base + opid,
+        headers=_bridge_headers(),
+        method="GET",
+    )
     deadline = time.time() + 150
     status = "timeout"
     while time.time() < deadline:
         time.sleep(2)
         try:
-            with urllib.request.urlopen(base + opid, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             st = body.get("status", "pending")
             if st not in ("pending", "queued"):
@@ -335,7 +348,7 @@ def shopping_update(action, item):
         req = urllib.request.Request(
             REMINDERS_URL,
             data=json.dumps({"action": action, "item": item, "list": "Shopping"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=_bridge_headers(),
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=20) as resp:

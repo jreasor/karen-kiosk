@@ -2,13 +2,21 @@
 """Karen kiosk -> Apple Reminders (iCloud) HTTP bridge.
 
 POST /update {"action": "add"|"remove", "item": "...", "list": "Shopping"}
-GET /health -> {"ok": true}
+GET  /health -> {"ok": true}
+GET  /result/<opid> -> {"ok": true, "status": "queued|removed:N|not_found"}
 
-macOS-only (osascript). Run as a launchd LaunchAgent so it starts at login and
-stays up; see com.valis.karen-reminders-bridge.plist. On first use macOS asks
-for Automation permission over Reminders -- click Allow.
+Security model:
+- binds 127.0.0.1 ONLY (no direct network exposure; Tailscale Serve fronts
+  HTTPS on the tailnet); requires X-Karen-Token on every request
+- token lives at the path in KAREN_BRIDGE_TOKEN_FILE (default
+  ~/Library/karen-bridge-token, mode 600); read per-request so rotation
+  takes effect without a restart
+
+macOS-only (osascript). Run as a launchd LaunchAgent so it starts at login
+and stays up; see com.valis.karen-reminders-bridge.plist.
 """
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
 import os
 import subprocess
@@ -16,6 +24,24 @@ import threading
 
 PORT = int(os.environ.get("KAREN_BRIDGE_PORT", "8787"))
 LIST_NAME = os.environ.get("KAREN_BRIDGE_LIST", "Shopping")
+BIND_HOST = os.environ.get("KAREN_BRIDGE_BIND", "127.0.0.1")
+TOKEN_FILE = os.environ.get("KAREN_BRIDGE_TOKEN_FILE", os.path.expanduser("~/Library/karen-bridge-token"))
+
+
+def current_token():
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as fh:
+            token = fh.read().strip()
+        return token or None
+    except OSError:
+        return None
+
+
+def token_ok(req_token):
+    expected = current_token()
+    if not expected:
+        return False
+    return hmac.compare_digest(req_token or "", expected)
 
 # The Shopping list has hundreds of iCloud-synced reminders; an AppleScript
 # whose-clause scan over it took ~58 s in practice. Removals run as queued
@@ -62,7 +88,7 @@ def list_exists():
         f'    end if\n'
         f'end tell'
     )
-    return run_osascript(script) == "yes"
+    return run_osascript(script, timeout=60) == "yes"
 
 
 def add_item(item):
@@ -70,12 +96,14 @@ def add_item(item):
         f'tell application "Reminders" to tell list "{_as_quote(LIST_NAME)}" '
         f'to make new reminder with properties {{name:"{_as_quote(item)}"}}'
     )
-    run_osascript(script)
+    run_osascript(script, timeout=60)
     return "added"
 
 
 def remove_item(item):
     # Single scan: materialize matches once, count, delete the references.
+    # iCloud materialization of the huge Shopping list measured ~58 s, so the
+    # timeout must comfortably exceed it.
     script = (
         f'tell application "Reminders"\n'
         f'    set matches to (every reminder of list "{_as_quote(LIST_NAME)}" whose name is "{_as_quote(item)}")\n'
@@ -84,12 +112,19 @@ def remove_item(item):
         f'    return n\n'
         f'end tell'
     )
-    removed = int(run_osascript(script) or "0")
+    removed = int(run_osascript(script, timeout=120) or "0")
     return f"removed:{removed}"
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def _authorized(self):
+        if token_ok(self.headers.get("X-Karen-Token", "")):
+            return True
+        self._send_json({"ok": False, "error": "unauthorized"}, 401)
+        return False
 
     def _send_json(self, payload, code=200):
         data = json.dumps(payload).encode("utf-8")
@@ -101,6 +136,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         req_path = self.path.split("?", 1)[0]
+        if not self._authorized():
+            return
         if req_path == "/health":
             ok = False
             error = None
@@ -124,6 +161,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.split("?", 1)[0] != "/update":
             self.send_error(404, "Not Found")
+            return
+        if not self._authorized():
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -169,8 +208,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), BridgeHandler)
-    print(f"karen-reminders-bridge on :{PORT} list='{LIST_NAME}'", flush=True)
+    server = ThreadingHTTPServer((BIND_HOST, PORT), BridgeHandler)
+    print(f"karen-reminders-bridge on {BIND_HOST}:{PORT} (token required) list='{LIST_NAME}'", flush=True)
     server.serve_forever()
 
 

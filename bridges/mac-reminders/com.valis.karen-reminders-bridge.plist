@@ -13,6 +13,11 @@
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>KAREN_BRIDGE_TOKEN_FILE</key>
+        <string>/Users/jreasor/Library/karen-bridge-token</string>
+    </dict>
     <key>StandardOutPath</key>
     <string>/Users/jreasor/Library/Logs/karen-reminders-bridge.log</string>
     <key>StandardErrorPath</key>
