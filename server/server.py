@@ -107,7 +107,7 @@ REMINDERS_URL = os.environ.get("KAREN_REMINDERS_URL", "")
 REMINDERS_TOKEN = os.environ.get("KAREN_BRIDGE_TOKEN", "")
 
 CACHE_TTL_S = 600
-PANEL_HOLD_S = {"time": 60, "weather": 60, "shopping": 15}
+PANEL_HOLD_S = {"time": 180, "weather": 180, "shopping": 15}
 
 TOOLS = [
     {
